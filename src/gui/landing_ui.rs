@@ -1,6 +1,7 @@
 //! «Для вас и Тренды», «Концерты», «Книги и подкасты» и чарт: блоки из скелета
 //! складываются в одну модель, каждый блок заполняется, когда приходят его данные.
 
+use super::covers::Cover;
 use super::*;
 use crate::landing::{BlockDef, LBlock as Block, LCard as Card2};
 use crate::net::group_digits;
@@ -38,7 +39,11 @@ fn color(c: Option<[u8; 3]>) -> Color {
 fn view_kind(kind: &str) -> &str {
     match kind {
         "RECOMMENDED_PLAYLISTS" | "NEW_PLAYLISTS" | "EDITORIAL_COMPILATION" | "NON_MUSIC_EDITORIAL_COMPILATION" | "PERSONAL_PLAYLISTS"
-        | "EDITORIAL_ARTISTS" | "PERSONAL_ARTISTS" | "EDITORIAL_ALBUMS" | "NON_MUSIC_CATALOG" => "CARDS",
+        | "EDITORIAL_ARTISTS" | "PERSONAL_ARTISTS" | "EDITORIAL_ALBUMS" | "NON_MUSIC_CATALOG" | "NON_MUSIC_CATEGORY" => "CARDS",
+        "PODCASTS_CHART_ALBUMS" => "CHART_ALBUMS",
+        // Лендинги жанров и подборок: у оригинала те же ленты карточек (модуль 84266 в 5772-…js).
+        "META_TAG_PLAYLISTS" | "META_TAG_POPULAR_PLAYLISTS" | "META_TAG_NEW_ALBUMS" | "META_TAG_POPULAR_ARTISTS" => "CARDS",
+        "EDITORIAL_WAVES" | "META_TAG_WAVE" => "WAVES",
         k => k,
     }
 }
@@ -52,6 +57,11 @@ pub(super) fn hidden_titles(cfg: &crate::config::Config) -> String {
     cfg.hidden_blocks.iter().map(|h| h.title.as_str()).collect::<Vec<_>>().join(", ")
 }
 
+/// Обложка карточки на открытом лендинге — для тоста подписки с карточки.
+pub(super) fn card_cover(target: &str) -> Option<String> {
+    LS.with(|l| l.borrow().cards.iter().flatten().find(|c| c.target == target).and_then(|c| c.covers.first().cloned()))
+}
+
 /// У afisha другие размеры картинок: только 100, 200 и 400.
 fn afisha_size(px: u32) -> u32 {
     [100, 200, 400].into_iter().find(|&s| s >= px).unwrap_or(400)
@@ -60,6 +70,14 @@ fn afisha_size(px: u32) -> u32 {
 impl Ctx {
     fn landing_key(def: &BlockDef) -> Option<String> {
         def.uri.as_ref().map(|u| format!("lblock:{}|{}", def.kind, u))
+    }
+
+    /// Выбранная вкладка помнится по странице, у лендингов по скелету — по id скелета.
+    fn landing_tab_key(&self, page: Page) -> String {
+        match page {
+            Page::Landing => format!("landing:{}", self.st.borrow().landing_key.clone().unwrap_or_default()),
+            p => format!("{p:?}"),
+        }
     }
 
     /// Блоки текущей вкладки: «шапка» скелета, полоса вкладок, блоки вкладки.
@@ -71,18 +89,24 @@ impl Ctx {
             desc: String::new(),
             uri: uri.map(String::from),
             more: false,
+            more_target: None,
+            text: String::new(),
+            lines: 0,
         };
         if page == Page::Concerts {
             return vec![def("CONCERTS_BIG", "Топ для вас", Some(FEED)), def("CONCERTS_GRID", "Концерты для вас", Some(FEED))];
         }
         let Some(sk) = sk else { return Vec::new() };
+        let key = self.landing_tab_key(page);
         let st = self.st.borrow();
         let shown = |d: &&BlockDef| !st.cfg.hidden_blocks.iter().any(|h| h.id == d.id);
         let mut out: Vec<BlockDef> = sk.head.iter().filter(shown).cloned().collect();
         if !sk.tabs.is_empty() {
-            let key = format!("{page:?}");
             let sel = LS.with(|l| l.borrow().tab.get(&key).copied()).unwrap_or(sk.selected).min(sk.tabs.len() - 1);
-            out.push(def("TABS", "", None));
+            // Одна вкладка («Эпохи», «Зимнее») — полосы вкладок нет, как у оригинала.
+            if sk.tabs.len() > 1 {
+                out.push(def("TABS", "", None));
+            }
             out.extend(sk.tabs[sel].blocks.iter().filter(shown).cloned());
         }
         out
@@ -111,13 +135,20 @@ impl Ctx {
         let app = ui.global::<App>();
         let page = app.get_page();
         let Some(net) = self.st.borrow().net.clone() else { return };
+        let landing_key = self.st.borrow().landing_key.clone().unwrap_or_default();
         let (title, skel) = match page {
             Page::Trends => ("Для вас и Тренды", Some("main")),
             Page::Nonmusic => ("Книги и подкасты", Some("non_music")),
             Page::Concerts => ("Концерты", None),
+            // Заголовок лендинга по ссылке — title скелета, он ставится, когда скелет придёт.
+            Page::Landing => ("", Some(landing_key.as_str())),
             _ => return,
         };
-        app.set_landing_title(crate::i18n::tr(title).into());
+        if page != Page::Landing {
+            app.set_landing_title(crate::i18n::tr(title).into());
+        }
+        // Кнопка «назад» у лендинга, открытого по ссылке (LandingPage оригинала: не корневой скелет и есть история).
+        app.set_landing_back(page == Page::Landing);
         if page == Page::Concerts && app.get_concert_date_bg().size().width == 0 {
             let size = self.size_for(94.0);
             let w = self.ui.clone();
@@ -149,6 +180,9 @@ impl Ctx {
             Data::Skeleton(s) => Some(s),
             _ => None,
         });
+        if let Some(sk) = sk.filter(|_| page == Page::Landing) {
+            app.set_landing_title(sk.title.as_str().into());
+        }
 
         // Новая страница, новый скелет или другая вкладка — модель собирается заново.
         let defs = self.landing_defs(page, sk);
@@ -164,8 +198,8 @@ impl Ctx {
                 && l.defs.iter().map(|d| &d.id).eq(defs.iter().map(|d| &d.id))
         });
         if !same {
-            if let Some(sk) = sk {
-                let key = format!("{page:?}");
+            if let Some(sk) = sk.filter(|sk| sk.tabs.len() > 1) {
+                let key = self.landing_tab_key(page);
                 let sel = LS.with(|l| l.borrow().tab.get(&key).copied()).unwrap_or(sk.selected).min(sk.tabs.len().saturating_sub(1));
                 let tabs: Vec<LTab> = sk.tabs.iter().map(|t| LTab { title: crate::i18n::tr(&t.title).into(), subtitle: t.subtitle.clone().into(), ..Default::default() }).collect();
                 let tabs_model = Rc::new(VecModel::from(tabs));
@@ -180,15 +214,18 @@ impl Ctx {
             }
             let rows: Vec<LBlock> = defs
                 .iter()
-                .map(|d| LBlock {
-                    kind: if d.kind == "TABS" {
-                        "TABS".into()
-                    } else if d.uri.is_some() {
-                        "LOADING".into()
-                    } else {
-                        SharedString::new()
+                .map(|d| match d.kind.as_str() {
+                    // Описание жанра приходит в самом скелете, без запроса.
+                    "OVERVIEW" if !d.text.is_empty() => LBlock {
+                        kind: "OVERVIEW".into(),
+                        title: d.title.clone().into(),
+                        desc: d.text.clone().into(),
+                        lines: d.lines as i32,
+                        ready: true,
+                        ..Default::default()
                     },
-                    ..Default::default()
+                    "TABS" => LBlock { kind: "TABS".into(), ..Default::default() },
+                    _ => LBlock { kind: if d.uri.is_some() { "LOADING".into() } else { SharedString::new() }, ..Default::default() },
                 })
                 .collect();
             let model = Rc::new(VecModel::from(rows));
@@ -268,7 +305,7 @@ impl Ctx {
             "ALBUM_PROMO" => (80.0, 321.0),
             "SIMPLE_ALBUM_PROMO" => (64.0, 64.0),
             "NEW_RELEASES" | "EDITORIAL_NEW_RELEASES" => (64.0, 282.0),
-            "SETS_BY_WAVES" | "WAVES" => (321.0, 0.0),
+            "SETS_BY_WAVES" | "WAVES" | "EDITORIAL_WAVES" | "META_TAG_WAVE" => (321.0, 0.0),
             "CONCERTS_BIG" => (333.0, 0.0),
             "CONCERTS_PERSONAL" | "CONCERTS_TOP" | "VIEWED_CONCERTS" | "CONCERTS_GRID" => (265.0, 0.0),
             "DONATIONS" => (156.0, 0.0),
@@ -279,12 +316,30 @@ impl Ctx {
             _ => (191.0, 0.0),
         };
         let concert = def.kind.starts_with("CONCERTS") || def.kind == "VIEWED_CONCERTS";
-        let rows: Vec<LCard> = cards
+        let second = match def.kind.as_str() {
+            "NEW_RELEASES" | "EDITORIAL_NEW_RELEASES" => Some(0),
+            "ALBUM_PROMO" | "LIKES_AND_HISTORY" | "MIXES_MUSIC" | "MIXES_GRID" => Some(1),
+            _ => None,
+        };
+        let pics = |c: &Card2| -> Vec<Cover<LCard>> {
+            let uri = |i: usize| c.covers.get(i).map(|s| s.as_str());
+            // Новый релиз: [фото исполнителя, обложка альбома].
+            let main = uri(matches!(def.kind.as_str(), "NEW_RELEASES" | "EDITORIAL_NEW_RELEASES") as usize);
+            let mut main = self.cover(main, css, |r: &mut LCard, img| r.cover = img);
+            if let (true, Some(m), Some(u)) = (concert, &mut main, c.covers.first()) {
+                m.url = crate::api::pic(u, afisha_size(m.px));
+            }
+            let cover2 = second.and_then(|i| self.cover(uri(i), css2, |r: &mut LCard, img| r.cover2 = img));
+            let cover3 = if def.kind == "LIKES_AND_HISTORY" { self.cover(uri(2), css2, |r: &mut LCard, img| r.cover3 = img) } else { None };
+            [main, cover2, cover3].into_iter().flatten().collect()
+        };
+        let rows = cards
             .iter()
             .map(|c| {
                 let (month, day, weekday) = c.date.clone().unwrap_or_default();
-                LCard {
+                let item = LCard {
                     title: c.title.clone().into(),
+                    playlist_target: playlist_cards::card_target(&c.target, &c.kind),
                     subtitle: c.subtitle.clone().into(),
                     sub2: c.sub2.clone().into(),
                     extra: c.extra.clone().into(),
@@ -300,43 +355,11 @@ impl Ctx {
                     pos: if c.pos > 0 { c.pos.to_string().into() } else { SharedString::new() },
                     trend: c.trend,
                     ..Default::default()
-                }
+                };
+                (item, pics(c))
             })
             .collect();
-        let cards_model = Rc::new(VecModel::from(rows));
-        for (k, c) in cards.iter().enumerate() {
-            let main = match def.kind.as_str() {
-                // Новый релиз: [фото исполнителя, обложка альбома].
-                "NEW_RELEASES" | "EDITORIAL_NEW_RELEASES" => c.covers.get(1),
-                _ => c.covers.first(),
-            };
-            if concert {
-                if let Some(u) = main.filter(|u| !u.is_empty()) {
-                    let px = (css * self.ui().window().scale_factor()).round() as u32;
-                    let size = afisha_size(px);
-                    let m = cards_model.clone();
-                    self.images.get_cancellable(&crate::api::pic(u, size), px, move |img| {
-                        if let Some(mut r) = m.row_data(k) {
-                            r.cover = img.clone();
-                            m.set_row_data(k, r);
-                        }
-                    });
-                }
-                continue;
-            }
-            self.load_cover(&cards_model, k, main.map(|s| s.as_str()).filter(|s| !s.is_empty()), css, |r, img| r.cover = img);
-            let second = match def.kind.as_str() {
-                "NEW_RELEASES" | "EDITORIAL_NEW_RELEASES" => c.covers.first(),
-                "ALBUM_PROMO" | "LIKES_AND_HISTORY" | "MIXES_MUSIC" | "MIXES_GRID" => c.covers.get(1),
-                _ => None,
-            };
-            if css2 > 0.0 {
-                self.load_cover(&cards_model, k, second.map(|s| s.as_str()).filter(|s| !s.is_empty()), css2, |r, img| r.cover2 = img);
-            }
-            if def.kind == "LIKES_AND_HISTORY" {
-                self.load_cover(&cards_model, k, c.covers.get(2).map(|s| s.as_str()), css2, |r, img| r.cover3 = img);
-            }
-        }
+        let cards_model = CoverModel::new(&self.images, rows);
 
         let tabs_model = Rc::new(VecModel::from(tabs.iter().map(|t| LTab { title: t.0.clone().into(), ..Default::default() }).collect::<Vec<_>>()));
         for (k, t) in tabs.iter().enumerate() {
@@ -378,8 +401,10 @@ impl Ctx {
         };
         let desc = if def.kind == "SPECIAL" { banner.subtitle.clone() } else { def.desc.clone() };
         let more = def.more || b.target.is_some() || def.kind == "CHART_TRACKS";
-        // На странице «Концерты» два блока и есть вся страница, их не прячем.
-        let can_hide = !def.id.is_empty() && !title.is_empty() && !matches!(def.kind.as_str(), "CONCERTS_BIG" | "CONCERTS_GRID");
+        // На странице «Концерты» два блока и есть вся страница, их не прячем. Скрывать можно
+        // блоки главной и «Книг и подкастов», не лендингов, открытых по ссылке.
+        let page = self.ui().global::<App>().get_page();
+        let can_hide = !def.id.is_empty() && !title.is_empty() && !matches!(def.kind.as_str(), "CONCERTS_BIG" | "CONCERTS_GRID") && page != Page::Landing;
         let row = LBlock {
             kind: kind.into(),
             title: crate::i18n::tr(&title).into(),
@@ -440,9 +465,9 @@ impl Ctx {
     }
 
     fn landing_select_tab(self: &Rc<Self>, k: usize) {
-        let page = self.ui().global::<App>().get_page();
+        let key = self.landing_tab_key(self.ui().global::<App>().get_page());
         LS.with(|l| {
-            l.borrow_mut().tab.insert(format!("{page:?}"), k);
+            l.borrow_mut().tab.insert(key, k);
         });
         self.refresh_landing();
     }
@@ -464,7 +489,7 @@ impl Ctx {
         LS.with(|l| l.borrow().cards.get(b)?.get(i).cloned())
     }
 
-    fn open_landing_target(self: &Rc<Self>, target: &str, title: &str, play: bool) {
+    pub(super) fn open_landing_target(self: &Rc<Self>, target: &str, title: &str, play: bool) {
         let (kind, arg) = target.split_once(':').unwrap_or((target, ""));
         match kind {
             "likes" => self.navigate(Page::List, Some("likes".into()), true),
@@ -482,18 +507,22 @@ impl Ctx {
             "concert" => sys::open_url(&format!("https://music.yandex.ru/concert/{arg}")),
             "album" | "playlist" if play => self.play_target(target, title),
             "artist" if play => {
-                if let Some(net) = self.st.borrow().net.clone() {
-                    net.play_artist(&self.player, arg, title, None);
-                    self.start();
-                }
+                let Some(net) = self.st.borrow().net.clone() else { return };
+                net.play_artist(&self.player, arg, title, None);
+                self.start();
             }
             _ => self.open_target(target, title),
         }
     }
 
     /// «Слушать» на карточке: альбом или плейлист целиком с первого трека.
-    fn play_target(self: &Rc<Self>, target: &str, title: &str) {
-        let Some(net) = self.st.borrow().net.clone() else { return };
+    pub(super) fn play_target(self: &Rc<Self>, target: &str, title: &str) {
+        let (net, request) = {
+            let mut st = self.st.borrow_mut();
+            let Some(net) = st.net.clone() else { return };
+            st.play_target_request = st.play_target_request.wrapping_add(1);
+            (net, st.play_target_request)
+        };
         let (target, title) = (target.to_string(), title.to_string());
         std::thread::spawn(move || {
             let res = match target.split(':').collect::<Vec<_>>().as_slice() {
@@ -502,9 +531,14 @@ impl Ctx {
                 _ => return,
             };
             let _ = slint::invoke_from_event_loop(move || {
-                with_ctx(|c| match res {
-                    Ok((tracks, kind, id)) => c.play_tracks(tracks, 0, kind, &id, &title),
-                    Err(e) => c.toast(format!("Не удалось включить: {e}")),
+                with_ctx(|c| {
+                    if c.st.borrow().play_target_request != request {
+                        return;
+                    }
+                    match res {
+                        Ok((tracks, kind, id)) => c.play_tracks(tracks, 0, kind, &id, &title),
+                        Err(e) => c.toast(format!("Не удалось включить: {e}")),
+                    }
                 })
             });
         });
@@ -545,7 +579,7 @@ impl Ctx {
             return;
         }
         let Some(c) = self.landing_card(b, i) else { return };
-        let play = play || matches!(kind.as_str(), "SETS_BY_WAVES" | "WAVES" | "NEUROMUSIC");
+        let play = play || matches!(kind.as_str(), "SETS_BY_WAVES" | "WAVES" | "EDITORIAL_WAVES" | "META_TAG_WAVE" | "NEUROMUSIC");
         self.open_landing_target(&c.target, &c.title, play);
     }
 
@@ -563,10 +597,21 @@ impl Ctx {
         if let Some(t) = &blk.target {
             return self.open_target(t, &def.title);
         }
+        // «Смотреть всё» с лендинга жанров ведёт на лендинг жанра или подборку (`viewAllAction.weblink`).
+        if let Some(t) = def.more_target.as_deref().filter(|t| ["landing:", "tag:", "nm-category:"].iter().any(|p| t.starts_with(p))) {
+            return self.open_target(t, &def.title);
+        }
+        // Новые релизы — как у оригинала: «Смотреть всё» берёт их из `entities` блока (до 100, с обложками
+        // альбомов). В самом блоке их всего восемь, и на обложке там фото исполнителя.
+        if matches!(def.kind.as_str(), "NEW_RELEASES" | "EDITORIAL_NEW_RELEASES") {
+            let key = format!("entities:{}", def.id);
+            self.st.borrow_mut().grid_titles.insert(key.clone(), def.title.clone());
+            return self.navigate(Page::Grid, Some(key), true);
+        }
         // «Смотреть всё»: карточки блока сеткой.
         let cards: Vec<Card> = LS.with(|l| l.borrow().cards.get(b).cloned()).unwrap_or_default()
             .into_iter()
-            .map(|c| Card { title: c.title, subtitle: c.subtitle, year: c.sub2, likes: c.likes, covers: c.covers, round: c.round, explicit: c.explicit, target: c.target })
+            .map(|c| Card { title: c.title, subtitle: c.subtitle, year: c.sub2, likes: c.likes, covers: c.covers, round: c.round, explicit: c.explicit, target: c.target, kind: c.kind })
             .collect();
         let key = format!("landing-{}", def.id);
         self.st.borrow_mut().cards.insert(key.clone(), cards);
@@ -585,16 +630,6 @@ impl Ctx {
     fn landing_like(self: &Rc<Self>, b: usize, i: usize) {
         let Some(t) = self.landing_track(&format!("L{b}"), i) else { return };
         self.like(t);
-        let Some(model) = LS.with(|l| l.borrow().model.clone()) else { return };
-        let Some(row) = model.row_data(b) else { return };
-        if let Some(mut r) = row.tracks.row_data(i) {
-            r.liked = !r.liked;
-            row.tracks.set_row_data(i, r);
-        }
-        if let Some(mut r) = row.chart.row_data(i) {
-            r.item.liked = !r.item.liked;
-            row.chart.set_row_data(i, r);
-        }
     }
 
     // ---------- чарт ----------
@@ -704,11 +739,6 @@ pub(super) fn register(app: &App) {
         with_ctx(|c| {
             let Some(t) = LS.with(|l| l.borrow().chart_tracks.get(i.max(0) as usize).cloned()) else { return };
             c.like(t);
-            let m = c.ui().global::<App>().get_chart_rows();
-            if let Some(mut r) = m.row_data(i as usize) {
-                r.item.liked = !r.item.liked;
-                m.set_row_data(i as usize, r);
-            }
         })
     });
 }

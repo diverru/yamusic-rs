@@ -55,6 +55,11 @@ pub fn is_shown(w: &slint::Window) -> bool {
     window(w).is_some_and(|w| w.isVisible() || w.isMiniaturized())
 }
 
+/// Свернуть окно в Dock.
+pub fn minimize(w: &slint::Window) {
+    w.set_minimized(true);
+}
+
 pub fn is_minimized(w: &slint::Window) -> bool {
     window(w).is_some_and(|w| w.isMiniaturized())
 }
@@ -126,6 +131,19 @@ pub fn open_url(url: &str) {
     if let Ok(mut child) = Command::new("open").arg(url).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
         std::thread::spawn(move || child.wait());
     }
+}
+
+/// Шаг колёсика задаёт сама macOS (ускорение мыши, инерция трекпада), общей настройки
+/// «строк за щелчок» нет: шаг остаётся шагом Slint.
+pub fn wheel_px(_horizontal: bool) -> Option<f32> {
+    None
+}
+
+/// Предпочитаемые языки системы из глобальных настроек (`AppleLanguages`), например `ru-RU`.
+/// Не прочиталось — пустой список, язык останется русским.
+pub fn preferred_languages() -> Vec<String> {
+    let Ok(out) = Command::new("defaults").args(["read", "-g", "AppleLanguages"]).stderr(Stdio::null()).output() else { return Vec::new() };
+    String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().trim_end_matches(',').strip_prefix('"')?.strip_suffix('"').map(String::from)).collect()
 }
 
 /// Память на macOS отдаёт система сама.

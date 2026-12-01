@@ -7,11 +7,17 @@ use reqwest::blocking::{Client, RequestBuilder};
 use reqwest::Method;
 use serde_json::{json, Value};
 use sha2::Sha256;
+use std::num::NonZeroU64;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::client::{token_allowed, ANDROID_CLIENT, API_BASE as BASE, MP3_SALT, SIGN_KEY};
 
 pub const WAVE: &str = "user:onyourwave";
+/// Срок одного запроса к аудиофайлу. Что не успело скачаться, докачает следующий запрос.
+/// Ошибка `download_to`, когда загрузку остановили.
+pub const STOPPED: &str = "остановлено";
+const STREAM_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub type Res<T> = Result<T, String>;
 
@@ -24,6 +30,11 @@ pub fn pic(uri: &str, size: u32) -> String {
     // get-music-misc отдаёт только эти размеры, на остальные — 404.
     let size = if uri.contains("/get-music-misc/") {
         [30, 40, 50, 75, 80, 100, 150, 160, 200, 300, 400, 460, 600, 700, 800, 1000].into_iter().find(|&s| s >= size).unwrap_or(1000)
+    } else if uri.contains("/get-music-feed-promotion/") {
+        // У промо-картинок («Актуальное» в «Книгах и подкастах») нет 600x600 — 404, карточки
+        // оставались пустыми. Оригинал просит их в 400 и 800 для экрана с масштабом
+        // (`PromotionsCard`: size 400, srcset 2x).
+        if size <= 400 { 400 } else { 800 }
     } else {
         [50, 100, 200, 300, 400, 600, 1000].into_iter().find(|&s| s >= size).unwrap_or(1000)
     };
@@ -35,9 +46,14 @@ pub struct Named {
     pub id: String,
     pub name: String,
     pub cover: Option<String>,
-    /// Фото без фона: телефон ставит его над названием трека в «Моей волне».
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    /// Фото без фона: его ставят над названием трека в «Моей волне».
     pub cutout: Option<String>,
+    /// «Сборник» вместо исполнителя.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub various: bool,
+    /// Составной исполнитель («A & B») по частям: меню трека открывает их по отдельности.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub decomposed: Vec<Named>,
 }
 
 #[derive(Clone, Debug)]
@@ -60,8 +76,13 @@ pub struct Track {
     pub artist_list: Vec<Named>,
     pub duration_ms: u64,
     pub cover: Option<String>,
+    /// Фото без фона, выпущенное к самому релизу (`cutoutCover` трека); есть не у всех.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub cutout: Option<String>,
     pub explicit: bool,
     pub lyrics: bool,
+    /// Популярный трек альбома (`bests`): у оригинала молния в строке.
+    pub best: bool,
     pub color: Option<[u8; 3]>,
     /// Для тегов скачанного файла: альбом, год, номер трека.
     pub album_title: String,
@@ -72,6 +93,14 @@ pub struct Track {
     /// Оттенок и энергия трека: по ним «Моя волна» на телефоне красит фон.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub mood: Option<Mood>,
+    /// `type` трека: music, podcast-episode, audiobook, fairy-tale… Пусто — music.
+    pub kind: String,
+    /// Первый трек тома в альбоме из нескольких томов: номер диска для заголовка «Диск N».
+    pub disk: Option<u32>,
+    /// День выхода выпуска (`pubDate`) по местному времени, как `new Date(pubDate)` в
+    /// `PodcastMeta` оригинала: дата под названием на странице подкаста.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub pub_date: Option<chrono::NaiveDate>,
 }
 
 /// `trackParameters` из ответа API.
@@ -83,6 +112,22 @@ pub struct Mood {
 }
 
 impl Track {
+    /// Тот же трек, но не привязанный к строке показанного плейлиста.
+    pub fn detached(mut self) -> Self {
+        self.playlist_slot = None;
+        self
+    }
+
+    /// Выпуск подкаста (`isTrackPodcast` оригинала).
+    pub fn is_episode(&self) -> bool {
+        self.kind == "podcast-episode"
+    }
+
+    /// Глава аудиокниги. Сказку (`fairy-tale`) оригинал считает обычным треком: «О треке».
+    pub fn is_chapter(&self) -> bool {
+        self.kind == "audiobook"
+    }
+
     /// "trackId:albumId" — такой формат ждут лайки и фидбек волны.
     pub fn full_id(&self) -> String {
         match &self.album_id {
@@ -93,6 +138,17 @@ impl Track {
 
     pub fn cover_url(&self, size: u32) -> Option<String> {
         self.cover.as_deref().map(|c| pic(c, size))
+    }
+
+    /// Фото над названием в «Моей волне», как у `VibePage` оригинала: только при главном
+    /// исполнителе (первом), сначала фото релиза, иначе фото этого исполнителя. Размер `orig`,
+    /// как у оригинала (`size: "orig"`): это кадр 5:4 с прозрачными краями, а квадратный
+    /// размер сервер обрезает по бокам.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub fn cutout_url(&self) -> Option<String> {
+        let main = self.artist_list.first()?;
+        let uri = self.cutout.as_deref().or(main.cutout.as_deref())?;
+        Some(format!("https://{}", uri.trim_start_matches("https://").replace("%%", "orig")))
     }
 }
 
@@ -109,13 +165,34 @@ pub struct Album {
     pub id: String,
     pub title: String,
     pub artists: String,
-    pub year: Option<u64>,
+    /// `u32`, как у трека: место под `about` без роста `net::Data` (clippy `large_enum_variant`).
+    pub year: Option<u32>,
     pub kind: String,
     pub cover: Option<String>,
     pub likes: u64,
     pub label: String,
+    pub label_id: Option<NonZeroU64>,
     pub artist_cover: Option<String>,
     pub artist_list: Vec<Named>,
+    /// Вкладка «О подкасте» / «О книге»; у музыки `None`. В коробке, чтобы альбомы в поиске и
+    /// коллекции не росли из-за полей немногих альбомов.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub about: Option<Box<AlbumAbout>>,
+}
+
+/// Что показывает вкладка «О …» подкаста, книги и сказки (`NonMusicContent` оригинала,
+/// `8390-…js`, модуль 98390): описание и строки сведений.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(target_os = "android", allow(dead_code))]
+pub struct AlbumAbout {
+    /// `description` текстом: в ответе бывают сущности и `<br>`.
+    pub description: String,
+    /// `contentWarning: explicit` — «Возрастное ограничение: 18+».
+    pub explicit: bool,
+    /// `durationSec` (у книг) — «Продолжительность».
+    pub duration_sec: u64,
+    /// Все `labels`: id (у кого есть — ссылка на страницу лейбла) и название.
+    pub labels: Vec<(Option<NonZeroU64>, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -151,9 +228,9 @@ pub struct Collection {
     pub likes_count: u64,
     pub likes_cover: Option<String>,
     pub likes_preview: Vec<Track>,
-    pub top_artists: Vec<TopArtist>,
-    pub playlist_tabs: Vec<(String, Vec<Playlist>)>,
-    pub album_tabs: Vec<(String, Vec<Album>)>,
+    pub top_artists: Arc<[TopArtist]>,
+    pub playlist_tabs: Arc<[(String, Vec<Playlist>)]>,
+    pub album_tabs: Arc<[(String, Vec<Album>)]>,
 }
 
 /// Вайб на колесе «Моей волны».
@@ -163,6 +240,8 @@ pub struct WheelItem {
     pub description: String,
     pub cover: Option<String>,
     pub round: bool,
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub control_accent: bool,
     pub seeds: Vec<String>,
     /// Цвет обложки: по его оттенку телефонный клиент красит подложку карточки.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -180,7 +259,7 @@ impl WheelItem {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Pin {
     pub title: String,
     pub subtitle: String,
@@ -222,11 +301,86 @@ pub struct Lyrics {
     pub writers: String,
 }
 
+/// Что окно «О треке» берёт из `full-info`: описание и альбом (подкаст, книга).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TrackInfo {
+    pub short_description: String,
+    pub album_id: Option<String>,
+    pub album_title: String,
+}
+
+/// Участники записи (`tracks/{id}/credits`): пары «роль — имя» в порядке ответа. Подписи
+/// ролей приходят с сервера.
+pub fn parse_credits(v: &Value) -> Vec<(String, String)> {
+    v.get("credits")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let title = c.get("title")?.as_str()?.trim();
+            let value = c.get("value")?.as_str()?.trim();
+            (!title.is_empty() && !value.is_empty()).then(|| (title.to_string(), value.to_string()))
+        })
+        .collect()
+}
+
+/// Текст из HTML описания выпуска: теги убираются, `<br>` и абзацы — переводы строк,
+/// сущности раскрываются. Оригинал вставляет HTML как есть, Slint его не рисует.
+pub fn plain_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(i) = rest.find('<') {
+        out.push_str(&rest[..i]);
+        let Some(j) = rest[i..].find('>') else {
+            out.push_str(&rest[i..]);
+            rest = "";
+            break;
+        };
+        let tag = rest[i + 1..i + j].trim_start_matches('/').to_ascii_lowercase();
+        let name = tag.split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("");
+        if matches!(name, "br" | "p" | "div" | "li") && !out.ends_with('\n') && !out.is_empty() {
+            out.push('\n');
+        }
+        rest = &rest[i + j + 1..];
+    }
+    out.push_str(rest);
+    let out = out
+        .replace("&nbsp;", "\u{a0}")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&laquo;", "«")
+        .replace("&raquo;", "»")
+        .replace("&mdash;", "—")
+        .replace("&ndash;", "–")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    out.lines().map(str::trim_end).collect::<Vec<_>>().join("\n").trim().to_string()
+}
+
 /// Откуда брать следующий пакет волны.
 pub enum WaveSession {
     New,
+    /// Новая «Моя волна» с этими настройками (seeds `setting…`).
+    Tuned(Vec<String>),
     Next(String),
     Clone(String),
+}
+
+/// Группа настроек «Моей волны»: «По характеру», «Под настроение» или «По языку».
+#[derive(Clone, Debug)]
+pub struct WaveSettingGroup {
+    pub name: String,
+    pub options: Vec<WaveSettingOption>,
+}
+
+#[derive(Clone, Debug)]
+pub struct WaveSettingOption {
+    pub name: String,
+    pub seed: String,
+    pub image: Option<String>,
+    /// «Любое»: настройка не задана.
+    pub any: bool,
 }
 
 pub struct Batch {
@@ -272,21 +426,23 @@ pub(crate) fn hex_color(v: Option<&Value>) -> Option<[u8; 3]> {
 }
 
 fn artists_of(v: &Value) -> Vec<Named> {
-    v.get("artists")
-        .and_then(|a| a.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| {
-                    Some(Named {
-                        id: s(x.get("id")).unwrap_or_default(),
-                        name: x.get("name")?.as_str()?.to_string(),
-                        cover: x.pointer("/cover/uri").and_then(|u| u.as_str()).map(String::from),
-                        cutout: x.pointer("/cutoutCover/uri").and_then(|u| u.as_str()).map(String::from),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    v.get("artists").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(named).collect()).unwrap_or_default()
+}
+
+fn named(x: &Value) -> Option<Named> {
+    // `decomposed` приходит парами «разделитель, исполнитель»: `[" & ", {…}, ", ", {…}]`;
+    // как у оригинала (модуль 53399), берётся исполнитель, перед которым стоит строка.
+    let decomposed = x.get("decomposed").and_then(|d| d.as_array()).map(|d| {
+        d.windows(2).filter(|w| w[0].is_string()).filter_map(|w| named(&w[1])).collect()
+    });
+    Some(Named {
+        id: s(x.get("id")).unwrap_or_default(),
+        name: x.get("name")?.as_str()?.to_string(),
+        cover: x.pointer("/cover/uri").and_then(|u| u.as_str()).map(String::from),
+        cutout: x.pointer("/cutoutCover/uri").and_then(|u| u.as_str()).map(String::from),
+        various: x.get("various").and_then(|v| v.as_bool()).unwrap_or(false),
+        decomposed: decomposed.unwrap_or_default(),
+    })
 }
 
 fn join_names(a: &[Named]) -> String {
@@ -300,7 +456,13 @@ fn playlist_entry_track(item: &Value, mut track: Track, revision: Option<u64>, i
 
 fn playlist_remove_index(list: &Value, track: &Track) -> Res<usize> {
     let items = list.get("tracks").and_then(Value::as_array).ok_or("нет списка треков")?;
-    let slot = track.playlist_slot.as_ref().ok_or("Нет ревизии показанного плейлиста. Обновите список")?;
+    let Some(slot) = track.playlist_slot.as_ref() else {
+        // Трек открыт не из этого плейлиста: убираем первое его вхождение.
+        return items
+            .iter()
+            .position(|item| s(item.get("id")).or_else(|| s(item.pointer("/track/id"))).as_ref() == Some(&track.id))
+            .ok_or_else(|| "трека нет в плейлисте".into());
+    };
     if list.get("revision").and_then(Value::as_u64) != Some(slot.revision) {
         return Err("Плейлист изменился. Выберите трек ещё раз после обновления".into());
     }
@@ -322,8 +484,7 @@ fn removal_uses_unfiltered_server_order() {
     let mut changed = list.clone();
     changed["revision"] = json!(13);
     assert!(playlist_remove_index(&changed, &selected).is_err());
-    assert!(playlist_remove_index(&list, &track).is_err());
-
+    assert_eq!(playlist_remove_index(&list, &track), Ok(1));
 }
 
 pub(crate) fn parse_track(v: &Value) -> Option<Track> {
@@ -347,16 +508,52 @@ pub(crate) fn parse_track(v: &Value) -> Option<Track> {
         artist_list,
         duration_ms: v.get("durationMs").and_then(|d| d.as_u64()).unwrap_or(0),
         cover: v.get("coverUri").and_then(|c| c.as_str()).map(String::from),
+        cutout: v.pointer("/cutoutCover/uri").and_then(|c| c.as_str()).map(String::from),
         explicit: v.get("contentWarning").and_then(|c| c.as_str()) == Some("explicit")
             || v.get("explicit").and_then(|c| c.as_bool()).unwrap_or(false),
         lyrics: flag("hasAvailableSyncLyrics") || flag("hasAvailableTextLyrics"),
+        best: album.and_then(|a| a.get("bests")).and_then(Value::as_array).is_some_and(|b| b.iter().any(|x| s(Some(x)) == s(v.get("id")))),
         color: hex_color(v.pointer("/derivedColors/average")),
         album_title: album.map(|a| str_of(a, "title")).unwrap_or_default(),
         year: album.and_then(|a| a.get("year")).and_then(|y| y.as_u64()).map(|y| y as u32),
         position: album.and_then(|a| a.pointer("/trackPosition/index")).and_then(|y| y.as_u64()).map(|y| y as u32),
         batch_id: String::new(),
         mood: mood_of(v),
+        kind: str_of(v, "type"),
+        disk: None,
+        pub_date: v.get("pubDate").and_then(Value::as_str).and_then(local_day),
     })
+}
+
+/// День по местному времени из даты ISO 8601 с поясом; без времени — как есть.
+fn local_day(iso: &str) -> Option<chrono::NaiveDate> {
+    match chrono::DateTime::parse_from_rfc3339(iso) {
+        Ok(t) => Some(t.with_timezone(&chrono::Local).date_naive()),
+        Err(_) => chrono::NaiveDate::parse_from_str(iso.get(..10)?, "%Y-%m-%d").ok(),
+    }
+}
+
+/// Треки всех томов альбома одним списком. Как `makeFlatVolumeItems` оригинала: заголовок
+/// «Диск N» стоит перед каждым томом, только если томов больше одного; номер —
+/// `albums[0].trackPosition.volume` первого трека тома.
+fn album_tracks(v: &Value) -> Vec<Track> {
+    let vols: Vec<&Vec<Value>> = v.get("volumes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_array).collect();
+    let bests: Vec<String> = v.get("bests").and_then(Value::as_array).into_iter().flatten().filter_map(|x| s(Some(x))).collect();
+    let mut tracks: Vec<Track> = Vec::new();
+    for (k, vol) in vols.iter().enumerate() {
+        let start = tracks.len();
+        tracks.extend(vol.iter().filter_map(parse_track).map(|mut t| {
+            t.best |= bests.contains(&t.id);
+            t
+        }));
+        if vols.len() > 1 {
+            if let Some(first) = tracks.get_mut(start) {
+                let number = vol.first().and_then(|t| t.pointer("/albums/0/trackPosition/volume")).and_then(Value::as_u64);
+                first.disk = Some(number.map_or(k as u32 + 1, |n| n as u32));
+            }
+        }
+    }
+    tracks
 }
 
 fn mood_of(v: &Value) -> Option<Mood> {
@@ -388,6 +585,7 @@ pub(crate) fn parse_album(v: &Value) -> Option<Album> {
         year: v
             .get("year")
             .and_then(|y| y.as_u64())
+            .and_then(|y| u32::try_from(y).ok())
             .or_else(|| v.get("releaseDate").and_then(|d| d.as_str()).and_then(|d| d.get(..4)).and_then(|y| y.parse().ok())),
         kind: s(v.get("type")).or_else(|| s(v.get("albumType"))).unwrap_or_default(),
         cover: v
@@ -397,8 +595,33 @@ pub(crate) fn parse_album(v: &Value) -> Option<Album> {
             .map(String::from),
         likes: v.get("likesCount").and_then(|c| c.as_u64()).unwrap_or(0),
         label: v.pointer("/labels/0/name").and_then(|l| l.as_str()).unwrap_or("").to_string(),
+        label_id: v.pointer("/labels/0/id").and_then(label_id),
         artist_cover: v.pointer("/artists/0/cover/uri").and_then(|u| u.as_str()).map(String::from),
+        about: matches!(str_of(v, "type").as_str(), "podcast" | "audiobook" | "fairy-tale").then(|| {
+            Box::new(AlbumAbout {
+                description: plain_text(&str_of(v, "description")),
+                explicit: str_of(v, "contentWarning") == "explicit",
+                duration_sec: v.get("durationSec").and_then(Value::as_u64).unwrap_or(0),
+                labels: v
+                    .get("labels")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|l| match l.as_str() {
+                        Some(name) => Some((None, name.to_string())),
+                        None => Some((l.get("id").and_then(label_id), l.get("name")?.as_str()?.to_string())),
+                    })
+                    .collect(),
+            })
+        }),
     })
+}
+
+fn label_id(id: &Value) -> Option<NonZeroU64> {
+    match id.as_str() {
+        Some(id) => id.parse().ok(),
+        None => id.as_u64().and_then(NonZeroU64::new),
+    }
 }
 
 pub(crate) fn parse_playlist(v: &Value) -> Option<Playlist> {
@@ -577,6 +800,7 @@ pub fn album_card(a: &Album) -> Card {
         round: false,
         explicit: false,
         target: format!("album:{}", a.id),
+        kind: a.kind.clone(),
     }
 }
 
@@ -590,6 +814,7 @@ pub fn playlist_card(p: &Playlist) -> Card {
         round: false,
         explicit: false,
         target: format!("playlist:{}:{}", p.uid, p.kind),
+        kind: String::new(),
     }
 }
 
@@ -603,6 +828,7 @@ pub fn artist_card(a: &Artist) -> Card {
         round: true,
         explicit: false,
         target: format!("artist:{}", a.id),
+        kind: String::new(),
     }
 }
 
@@ -624,6 +850,7 @@ fn release_card(v: &Value) -> Option<Card> {
         round: false,
         explicit: false,
         target: format!("album:{}", a.id),
+        kind: a.kind.clone(),
     })
 }
 
@@ -665,7 +892,7 @@ fn parse_pin(v: &Value) -> Option<Pin> {
         "wave_item" => Pin {
             title: str_of(d, "title"),
             subtitle: str_of(d, "header"),
-            cover: cover("/backgroundImageUrl").or_else(|| cover("/agent/cover/uri")),
+            cover: cover("/agent/cover/uri").or_else(|| cover("/backgroundImageUrl")),
             round: true,
             target: format!("station:{}", str_of(d, "stationId")),
         },
@@ -703,6 +930,8 @@ pub struct Card {
     pub explicit: bool,
     /// album:ID, playlist:UID:KIND, artist:ID, tag:ID
     pub target: String,
+    /// Тип альбома (`podcast`, `audiobook`, …), у остальных карточек пусто.
+    pub kind: String,
 }
 
 pub fn parse_card(it: &Value) -> Option<Card> {
@@ -721,6 +950,7 @@ pub fn parse_card(it: &Value) -> Option<Card> {
                 round: false,
                 explicit: explicit(&v),
                 target: format!("album:{}", a.id),
+                kind: a.kind.clone(),
             }
         }
         "liked_playlist_item" | "playlist_item" => {
@@ -735,6 +965,7 @@ pub fn parse_card(it: &Value) -> Option<Card> {
                 round: false,
                 explicit: false,
                 target: format!("playlist:{}:{}", p.uid, p.kind),
+                kind: String::new(),
             }
         }
         "artist_item" => {
@@ -748,6 +979,7 @@ pub fn parse_card(it: &Value) -> Option<Card> {
                 round: true,
                 explicit: false,
                 target: format!("artist:{}", a.id),
+                kind: String::new(),
             }
         }
         "track_item" => {
@@ -764,6 +996,7 @@ pub fn parse_card(it: &Value) -> Option<Card> {
                     Some(a) => format!("album:{a}"),
                     None => format!("track:{}", t.id),
                 },
+                kind: String::new(),
             }
         }
         "mix_card_item" => Card {
@@ -778,7 +1011,8 @@ pub fn parse_card(it: &Value) -> Option<Card> {
                 .unwrap_or_default(),
             round: false,
             explicit: false,
-            target: format!("tag:{}", d.pointer("/action/weblink").and_then(|w| w.as_str()).unwrap_or("").trim_start_matches("/tag/")),
+            target: d.pointer("/action/weblink").and_then(|w| w.as_str()).map(crate::landing::web_target).unwrap_or_default(),
+            kind: String::new(),
         },
         _ => return None,
     })
@@ -902,8 +1136,102 @@ fn xml_tag<'a>(xml: &'a str, name: &str) -> Res<&'a str> {
     Ok(&xml[start..end])
 }
 
+/// Прямая ссылка `get-mp3` из XML download-info.
+fn direct_mp3(xml: &str) -> Res<String> {
+    let host = xml_tag(xml, "host")?;
+    let path = xml_tag(xml, "path")?;
+    let ts = xml_tag(xml, "ts")?;
+    let sg = xml_tag(xml, "s")?;
+    let digest = Md5::digest(format!("{MP3_SALT}{}{sg}", path.get(1..).unwrap_or("")).as_bytes());
+    let hash: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("https://{host}/get-mp3/{hash}/{ts}{path}"))
+}
+
+/// Какой вариант download-info уже играет: докачка ищет его, а не выбирает качество заново.
+#[derive(PartialEq, Eq)]
+struct VariantKey {
+    codec: String,
+    bitrate: u64,
+    preview: bool,
+}
+
+fn variant_key(x: &Value) -> VariantKey {
+    VariantKey {
+        codec: x.get("codec").and_then(|c| c.as_str()).unwrap_or("mp3").to_string(),
+        bitrate: x.get("bitrateInKbps").and_then(|b| b.as_u64()).unwrap_or(0),
+        preview: x.get("preview").and_then(|p| p.as_bool()).unwrap_or(false),
+    }
+}
+
+fn find_variant<'a>(arr: &'a [Value], key: &VariantKey) -> Option<&'a Value> {
+    arr.iter().find(|x| variant_key(x) == *key)
+}
+
+/// Вариант под текущее качество: 0 — максимальный mp3, 1 — mp3 до 192, 2 — минимальный mp3.
+fn pick_variant(arr: &[Value], quality: u8) -> Option<&Value> {
+    let rank = |x: &&Value| {
+        (
+            !x.get("preview").and_then(|p| p.as_bool()).unwrap_or(false),
+            x.get("bitrateInKbps").and_then(|b| b.as_u64()).unwrap_or(0),
+        )
+    };
+    let mp3 = || arr.iter().filter(|x| x.get("codec").and_then(|c| c.as_str()) == Some("mp3"));
+    let full = |x: &&Value| !x.get("preview").and_then(|p| p.as_bool()).unwrap_or(false);
+    let bitrate = |x: &&Value| x.get("bitrateInKbps").and_then(|b| b.as_u64()).unwrap_or(0);
+    match quality {
+        2 => mp3().filter(full).min_by_key(bitrate),
+        1 => mp3().filter(full).filter(|x| bitrate(x) <= 192).max_by_key(bitrate),
+        _ => None,
+    }
+    .or_else(|| mp3().max_by_key(rank))
+    .or_else(|| arr.iter().max_by_key(rank))
+}
+
+/// Прямая ссылка на аудио и его формат («MP3 320»).
+/// Поле для повторной подписи скрыто: его читает только [`Api::stream_again`].
+pub struct StreamUrl {
+    pub url: String,
+    pub format: String,
+    again: Again,
+}
+
+enum Again {
+    /// Тот же вариант download-info.
+    Variant(VariantKey),
+    /// get-file-info с тем же качеством и одним кодеком.
+    File { quality: &'static str, codec: String },
+}
+
 fn short(s: &str) -> String {
     s.chars().take(200).collect()
+}
+
+/// Ключ волны в Коллекции, как у карты `library.vibes` оригинала: сиды без повторов, по
+/// порядку, через запятую.
+pub fn wave_key(seeds: &[String]) -> String {
+    let mut seeds: Vec<&str> = seeds.iter().map(String::as_str).collect();
+    seeds.sort_unstable();
+    seeds.dedup();
+    seeds.join(",")
+}
+
+/// Ответ `account/experiments/details` → имена экспериментов с группой `on`.
+fn experiments_on(v: &Value) -> std::collections::HashSet<String> {
+    v.as_object()
+        .map(|m| m.iter().filter(|(_, e)| e.get("group").and_then(|g| g.as_str()) == Some("on")).map(|(k, _)| k.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// Ответ `collection/sync` → ключи волн из `likedWaves`.
+fn parse_liked_waves(v: &Value) -> Option<std::collections::HashSet<String>> {
+    let liked = v.pointer("/values/likedWaves/values/liked")?.as_array()?;
+    Some(
+        liked
+            .iter()
+            .filter_map(|w| w.get("seeds")?.as_array())
+            .map(|seeds| wave_key(&seeds.iter().filter_map(|s| s.as_str().map(String::from)).collect::<Vec<_>>()))
+            .collect(),
+    )
 }
 
 impl Api {
@@ -916,6 +1244,10 @@ impl Api {
             .build()
             .expect("http client");
         Api { http, token: token.trim().to_string() }
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
     }
 
     /// Настройки аккаунта: `aiContentReductionEnabled` и прочее.
@@ -1059,19 +1391,26 @@ impl Api {
         v.pointer("/cover/uri").and_then(|u| u.as_str()).map(String::from)
     }
 
-    pub fn collection(&self, uid: &str) -> Res<Collection> {
+    pub fn collection_likes(&self) -> Res<(u64, Vec<Track>)> {
         let likes = self.get_raw("/landing-blocks/collection/playlist-with-likes?count=8")?;
+        let count = likes.pointer("/summary/count").and_then(|c| c.as_u64()).unwrap_or(0);
+        let tracks = likes.get("tracks").and_then(|t| t.as_array()).map(|a| a.iter().filter_map(parse_track).collect()).unwrap_or_default();
+        Ok((count, tracks))
+    }
+
+    pub fn collection(&self, uid: &str) -> Res<Collection> {
+        let (likes_count, likes_preview) = self.collection_likes()?;
         let top = self.get_raw("/personal/top/artists/month?count=5").unwrap_or_default();
         let pls = self.get_raw("/landing-blocks/collection/playlists-liked-and-playlists-created?count=8").unwrap_or_default();
         let albums = self.get_raw("/landing-blocks/collection/albums-liked-and-albums-presaved?count=8").unwrap_or_default();
         let likes_cover = self.likes_cover(uid);
         Ok(Collection {
-            likes_count: likes.pointer("/summary/count").and_then(|c| c.as_u64()).unwrap_or(0),
+            likes_count,
             likes_cover,
-            likes_preview: likes.get("tracks").and_then(|t| t.as_array()).map(|a| a.iter().filter_map(parse_track).collect()).unwrap_or_default(),
+            likes_preview,
             top_artists: top.get("artists").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(parse_top_artist).collect()).unwrap_or_default(),
-            playlist_tabs: tabs(&pls, "playlist", parse_playlist),
-            album_tabs: tabs(&albums, "album", parse_album),
+            playlist_tabs: tabs(&pls, "playlist", parse_playlist).into(),
+            album_tabs: tabs(&albums, "album", parse_album).into(),
         })
     }
 
@@ -1159,6 +1498,37 @@ impl Api {
         }
     }
 
+    /// Включённые серверные эксперименты оригинала (`account/experiments/details`): имена с
+    /// группой `on`, как у `checkExperiment(имя, "on")`.
+    pub fn experiments_on(&self) -> Res<std::collections::HashSet<String>> {
+        let v = self.get_raw("/account/experiments/details")?;
+        Ok(experiments_on(&v))
+    }
+
+    /// Волны в Коллекции (ключи — `wave_key`): `collection/sync` только с `likedWaves`, как
+    /// `library.getData([LIKED_VIBES])` оригинала.
+    pub fn liked_waves(&self) -> Res<std::collections::HashSet<String>> {
+        let v = self.post_raw("/collection/sync", &json!({ "likedWaves": { "allValuesRequired": true } }))?;
+        parse_liked_waves(&v).ok_or_else(|| "в ответе нет likedWaves".into())
+    }
+
+    /// «Нравится» у волны: `collection/v1/waves/like` или `unlike`, сиды — без повторов и по
+    /// порядку, как в `library.toggleVibeLike` оригинала.
+    pub fn like_wave(&self, seeds: &[String], like: bool) -> Res<()> {
+        let path = if like { "/collection/v1/waves/like" } else { "/collection/v1/waves/unlike" };
+        let key = wave_key(seeds);
+        let seeds: Vec<&str> = key.split(',').collect();
+        self.post_raw(path, &json!({ "waves": [{ "seeds": seeds }] })).map(|_| ())
+    }
+
+    /// «Поделиться» волной: `PUT wave/v1/shares` с сидами отдаёт `shareId`, ссылка —
+    /// `/myvibe/<shareId>` на сайте Музыки, как у `ShareVibeMenuItem` оригинала.
+    pub fn share_wave(&self, seeds: &[String]) -> Res<String> {
+        let v = self.send_raw(self.desktop_req(Method::PUT, "/wave/v1/shares").json(&json!({ "seeds": seeds })))?;
+        let id = s(v.get("shareId")).ok_or("в ответе нет shareId")?;
+        Ok(format!("https://music.yandex.ru/myvibe/{id}"))
+    }
+
     /// Лайк альбома или исполнителя: `kind` — albums или artists.
     pub fn like_entity(&self, uid: &str, kind: &str, id: &str, remove: bool) -> Res<()> {
         let action = if remove { "remove" } else { "add-multiple" };
@@ -1171,6 +1541,83 @@ impl Api {
             .map(|_| ())
     }
 
+    /// Всё содержимое блока лендинга, как на странице `entities` оригинала: первая страница, 100 карточек.
+    pub fn block_entities(&self, id: &str) -> Res<Vec<Card>> {
+        Ok(cards(&self.get_raw(&format!("/landing/block/{id}/entities?page=0&pageSize=100"))?))
+    }
+
+    /// Подкатегория подкастов (`/non-music/category/<id>/albums`): название и подкасты.
+    pub fn nonmusic_category(&self, id: &str) -> Res<(String, Vec<Card>)> {
+        let v = self.get_raw(&format!("/non-music/category/{id}/albums"))?;
+        let ids: Vec<String> = v.get("albums").and_then(|a| a.as_array()).into_iter().flatten().filter_map(|x| s(Some(x))).collect();
+        let mut cards = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(100) {
+            let v = self.get("/albums", &[("album-ids", &chunk.join(","))])?;
+            cards.extend(v.as_array().into_iter().flatten().filter_map(parse_album).map(|a| album_card(&a)));
+        }
+        Ok((str_of(&v, "title"), cards))
+    }
+
+    /// «Моя полка» (`/collection/shelf` оригинала): недавно прослушанное и отложенное.
+    pub fn bookshelf(&self) -> Res<Vec<(String, Vec<Card>)>> {
+        ["recently-played", "liked"]
+            .iter()
+            .map(|part| {
+                let v = self.get_raw(&format!("/non-music/bookshelf/{part}"))?;
+                let cards = v
+                    .get("entities")
+                    .and_then(|e| e.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| parse_album(e.get("album")?))
+                    .map(|a| album_card(&a))
+                    .collect();
+                Ok((str_of(&v, "title"), cards))
+            })
+            .collect()
+    }
+
+    /// «Новые выпуски» с полки: выпуски из блоков `non-music/new-episodes`.
+    pub fn new_episodes(&self) -> Res<(String, Vec<Track>)> {
+        let v = self.get_raw("/non-music/new-episodes")?;
+        let tracks = v
+            .get("blocks")
+            .and_then(|b| b.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|b| b.get("entities")?.as_array())
+            .flatten()
+            .filter_map(|e| parse_track(e.get("track")?))
+            .collect();
+        Ok((str_of(&v, "title"), tracks))
+    }
+
+    /// Подборка (`/tag/autumn`): название тега и его плейлисты, как TagPage оригинала —
+    /// `tags/{id}/playlist-ids`, затем сами плейлисты `playlists?playlistIds=uid:kind,…`.
+    pub fn tag_playlists(&self, id: &str) -> Res<(String, Vec<Card>)> {
+        let v = self.get_raw(&format!("/tags/{id}/playlist-ids"))?;
+        let title = v.pointer("/tag/name").and_then(|t| t.as_str()).unwrap_or("").to_string();
+        let ids: Vec<String> = v
+            .get("ids")
+            .and_then(|i| i.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|x| Some(format!("{}:{}", s(x.get("uid"))?, s(x.get("kind"))?)))
+            .collect();
+        if ids.is_empty() {
+            return Ok((title, Vec::new()));
+        }
+        let v = self.get_raw(&format!("/playlists?resumeStream=false&playlistIds={}", ids.join(",")))?;
+        let cards = v
+            .get("playlists")
+            .and_then(|p| p.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|x| Some(Card { likes: x.get("likesCount").and_then(|l| l.as_u64()), ..playlist_card(&parse_playlist(x)?) }))
+            .collect();
+        Ok((title, cards))
+    }
+
     /// Вкладки «Смотреть всё» коллекции: block — playlists-liked-and-playlists-created или albums-liked-and-albums-presaved.
     pub fn collection_tabs(&self, block: &str) -> Res<Vec<(String, Vec<Card>)>> {
         let v = self.get_raw(&format!("/landing-blocks/collection/{block}?count=500"))?;
@@ -1181,10 +1628,31 @@ impl Api {
         })
     }
 
-    /// Все альбомы исполнителя: path — direct-albums или also-albums, sort — year или rating.
-    pub fn artist_albums(&self, id: &str, path: &str, sort: &str) -> Res<Vec<Card>> {
-        let v = self.get_raw(&format!("/artists/{id}/{path}?page=0&page-size=200&sort-by={sort}"))?;
+    /// Вкладки «Мои плейлисты» самими плейлистами: на телефоне их сортируют по дате и названию.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn collection_playlists(&self) -> Res<Vec<(String, Vec<Playlist>)>> {
+        let v = self.get_raw("/landing-blocks/collection/playlists-liked-and-playlists-created?count=500")?;
+        Ok(tabs(&v, "playlist", parse_playlist))
+    }
+
+    /// Все альбомы исполнителя: path — discography-albums (студийные), direct-albums или also-albums (сборники).
+    /// От новых к старым: страницы альбомов оригинала всегда просят `sort-by=year` (#91).
+    pub fn artist_albums(&self, id: &str, path: &str) -> Res<Vec<Card>> {
+        let v = self.get_raw(&format!("/artists/{id}/{path}?page=0&page-size=200&sort-by=year"))?;
         Ok(v.get("albums").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(parse_album).map(|a| album_card(&a)).collect()).unwrap_or_default())
+    }
+
+    pub fn label_albums(&self, id: &str, limit: usize, by_popularity: bool) -> Res<Vec<Card>> {
+        let page_size = limit.to_string();
+        let sort = if by_popularity { "rating" } else { "year" };
+        let v = self.get(&format!("/labels/{id}/albums"), &[("page", "0"), ("pageSize", &page_size), ("sortBy", sort), ("sortOrder", "desc")])?;
+        Ok(v.get("albums").and_then(Value::as_array).into_iter().flatten().filter_map(parse_album).map(|a| album_card(&a)).collect())
+    }
+
+    pub fn label_artists(&self, id: &str, limit: usize) -> Res<Vec<Card>> {
+        let page_size = limit.to_string();
+        let v = self.get(&format!("/labels/{id}/artists"), &[("page", "0"), ("pageSize", &page_size)])?;
+        Ok(v.get("artists").and_then(Value::as_array).into_iter().flatten().filter_map(parse_artist).map(|a| artist_card(&a)).collect())
     }
 
     pub fn similar_artists(&self, id: &str) -> Res<Vec<Card>> {
@@ -1230,8 +1698,11 @@ impl Api {
         Ok(v.as_array().map(|a| a.iter().filter_map(|x| s(x.get("id"))).collect()).unwrap_or_default())
     }
 
-    pub fn wheel(&self) -> Res<Vec<WheelItem>> {
-        let (status, text) = self.send_text(self.desktop_req(Method::POST, "/wheel/new").json(&json!({})))?;
+    /// Колесо вайбов для играющей волны: по ней сервер решает, нужны ли «Назад к привычному»
+    /// и «Встряхнуть», как `wheelNew({context})` оригинала. Пустые `seeds` — без контекста.
+    pub fn wheel(&self, seeds: &[String]) -> Res<Vec<WheelItem>> {
+        let body = if seeds.is_empty() { json!({}) } else { json!({ "context": { "type": "WAVE", "data": { "seeds": seeds } } }) };
+        let (status, text) = self.send_text(self.desktop_req(Method::POST, "/wheel/new").json(&body))?;
         if !status.is_success() {
             return Err(format!("HTTP {status}: {}", short(&text)));
         }
@@ -1248,6 +1719,7 @@ impl Api {
                             description: str_of(it, "description"),
                             cover: d.pointer("/agent/cover/uri").and_then(|u| u.as_str()).map(String::from),
                             round: d.pointer("/agent/entity/type").and_then(|t| t.as_str()) == Some("artist"),
+                            control_accent: it.get("style").and_then(Value::as_str) == Some("CONTROL_ACCENT"),
                             color: hex_color(d.pointer("/agent/cover/color")),
                             seeds: d
                                 .pointer("/wave/seeds")
@@ -1310,7 +1782,7 @@ impl Api {
     /// перезапуска: сервер заводит новую сессию с историей старой. Если сессия истекла или
     /// её нет, начинается новая.
     pub fn wave_session(&self, station: &str, session: WaveSession, queue: &[String], feedbacks: &[Value]) -> Res<Batch> {
-        match session {
+        match &session {
             WaveSession::Next(id) => {
                 let mut body = json!({ "queue": queue });
                 if !feedbacks.is_empty() {
@@ -1339,11 +1811,14 @@ impl Api {
                     Err(e) => crate::config::log(format!("сессия {id}: {e}, начинаем новую")),
                 }
             }
-            WaveSession::New => {}
+            WaveSession::New | WaveSession::Tuned(_) => {}
         }
         let mut seeds = vec![station.to_string()];
         if station == WAVE {
-            seeds.extend(self.wave_settings());
+            match session {
+                WaveSession::Tuned(settings) => seeds.extend(settings.into_iter().filter(|s| !s.is_empty())),
+                _ => seeds.extend(self.wave_settings()),
+            }
         }
         let mut body = json!({
             "seeds": seeds,
@@ -1378,7 +1853,7 @@ impl Api {
 
     /// Настройки «Моей волны» («По характеру», «Под настроение», «По языку»), выбранные в любом
     /// клиенте: seeds `setting…` последней волны, если это была «Моя волна».
-    fn wave_settings(&self) -> Vec<String> {
+    pub fn wave_settings(&self) -> Vec<String> {
         let v = match self.get("/rotor/wave/last", &[]) {
             Ok(v) => v,
             Err(e) => {
@@ -1397,6 +1872,64 @@ impl Api {
         } else {
             Vec::new()
         }
+    }
+
+    /// Подпись и название последней волны аккаунта («Моя волна под занятие», «В дороге»), если
+    /// это волна по `station`. Оригинал берёт их отсюда же (`getLastVibe`); станция — первый сид.
+    pub fn wave_title(&self, station: &str) -> Option<(String, String)> {
+        let v = match self.get("/rotor/wave/last", &[]) {
+            Ok(v) => v,
+            Err(e) => {
+                crate::config::log(format!("rotor/wave/last: {e}"));
+                return None;
+            }
+        };
+        let name = str_of(&v, "name");
+        (v.pointer("/seeds/0").and_then(|s| s.as_str()) == Some(station) && !name.is_empty())
+            .then(|| (str_of(&v, "description"), name))
+    }
+
+    /// Какие настройки есть у «Моей волны»: названия, картинки и seeds приходят с сервера.
+    /// Первая группа — «Под занятие»: у её вариантов seed — станция `activity:…`.
+    pub fn wave_setting_groups(&self) -> Res<Vec<WaveSettingGroup>> {
+        let v = self.get("/rotor/wave/settings", &[])?;
+        let all = v.get("settingRestrictions").ok_or("нет settingRestrictions")?;
+        let activities: Vec<WaveSettingOption> = v
+            .get("blocks")
+            .and_then(|b| b.as_array())
+            .into_iter()
+            .flatten()
+            .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("contexts"))
+            .filter_map(|b| b.get("items")?.as_array())
+            .flatten()
+            .filter_map(|it| {
+                Some(WaveSettingOption {
+                    name: str_of(it, "name"),
+                    seed: format!("{}:{}", it.pointer("/id/type")?.as_str()?, it.pointer("/id/tag")?.as_str()?),
+                    image: it.get("fullImageUrl").and_then(|u| u.as_str()).map(|u| pic(u, 48)),
+                    any: false,
+                })
+            })
+            .collect();
+        let activity = (!activities.is_empty()).then(|| WaveSettingGroup { name: "Под занятие".into(), options: activities });
+        let groups = activity.into_iter().chain(["diversity", "moodEnergy", "language"]
+            .iter()
+            .filter_map(|key| all.get(*key))
+            .map(|g| WaveSettingGroup {
+                name: str_of(g, "name"),
+                options: g
+                    .get("possibleValues")
+                    .and_then(|a| a.as_array())
+                    .map(|a| a.iter().map(|o| WaveSettingOption {
+                        name: str_of(o, "name"),
+                        seed: str_of(o, "serializedSeed"),
+                        image: o.get("imageUrl").and_then(|u| u.as_str()).map(String::from),
+                        any: o.get("unspecified").and_then(|u| u.as_bool()).unwrap_or(false),
+                    }).collect())
+                    .unwrap_or_default(),
+            }))
+            .collect();
+        Ok(groups)
     }
 
     /// Отправить фидбек сессии (тело из [`session_event`]).
@@ -1447,12 +1980,35 @@ impl Api {
             .map(|_| ())
     }
 
-    pub fn dislike(&self, uid: &str, track_full_id: &str) -> Res<()> {
+    pub fn dislike(&self, uid: &str, track_full_id: &str, remove: bool) -> Res<()> {
+        let action = if remove { "remove" } else { "add-multiple" };
         self.send(
-            self.req(Method::POST, &format!("/users/{uid}/dislikes/tracks/add-multiple"))
+            self.req(Method::POST, &format!("/users/{uid}/dislikes/tracks/{action}"))
                 .form(&[("track-ids", track_full_id)]),
         )
-        .map(|v| crate::config::log(format!("dislike {track_full_id}: {v}")))
+        .map(|v| crate::config::log(format!("dislike {action} {track_full_id}: {v}")))
+    }
+
+    pub fn dislike_artist(&self, uid: &str, id: &str, remove: bool) -> Res<()> {
+        let action = if remove { "remove" } else { "add-multiple" };
+        self.send(self.req(Method::POST, &format!("/users/{uid}/dislikes/artists/{action}")).form(&[("artist-ids", id)]))
+            .map(|_| ())
+    }
+
+    /// Исполнители с дизлайком, новые сверху.
+    pub fn disliked_artists(&self, uid: &str) -> Res<Vec<Artist>> {
+        let v = self.get(&format!("/users/{uid}/dislikes/artists"), &[("with-timestamps", "false")])?;
+        Ok(v.as_array()
+            .map(|a| a.iter().filter_map(|x| parse_artist(x.get("artist").unwrap_or(x))).collect())
+            .unwrap_or_default())
+    }
+
+    pub fn disliked_ids(&self, uid: &str) -> Res<Vec<String>> {
+        let v = self.get(&format!("/users/{uid}/dislikes/tracks"), &[])?;
+        Ok(v.pointer("/library/tracks")
+            .and_then(|t| t.as_array())
+            .map(|a| a.iter().filter_map(|x| s(x.get("id"))).collect())
+            .unwrap_or_default())
     }
 
     // ---------- каталог ----------
@@ -1500,12 +2056,7 @@ impl Api {
     pub fn album(&self, id: &str) -> Res<(Album, Vec<Track>)> {
         let v = self.get(&format!("/albums/{id}/with-tracks"), &[])?;
         let album = parse_album(&v).ok_or("нет данных об альбоме")?;
-        let tracks = v
-            .get("volumes")
-            .and_then(|x| x.as_array())
-            .map(|vols| vols.iter().filter_map(|d| d.as_array()).flatten().filter_map(parse_track).collect())
-            .unwrap_or_default();
-        Ok((album, tracks))
+        Ok((album, album_tracks(&v)))
     }
 
     pub fn playlist(&self, uid: &str, kind: &str) -> Res<(Playlist, Vec<Track>)> {
@@ -1528,6 +2079,15 @@ impl Api {
     pub fn playlists(&self, uid: &str) -> Res<Vec<Playlist>> {
         let v = self.get(&format!("/users/{uid}/playlists/list"), &[])?;
         Ok(v.as_array().map(|a| a.iter().filter_map(parse_playlist).collect()).unwrap_or_default())
+    }
+
+    /// Какие из плейлистов `kinds` уже содержат трек: так оригинал ставит галочки в меню.
+    pub fn playlists_with_track(&self, uid: &str, kinds: &[String], track_id: &str) -> Res<Vec<String>> {
+        let v = self.get(&format!("/users/{uid}/playlists"), &[("kinds", kinds.join(",").as_str()), ("rich-tracks", "false")])?;
+        let has = |p: &&Value| {
+            p.get("tracks").and_then(Value::as_array).is_some_and(|ts| ts.iter().any(|t| s(t.get("id")).as_deref() == Some(track_id)))
+        };
+        Ok(v.as_array().map(|a| a.iter().filter(has).filter_map(|p| s(p.get("kind"))).collect()).unwrap_or_default())
     }
 
     pub fn create_playlist(&self, uid: &str, title: &str) -> Res<Playlist> {
@@ -1572,7 +2132,7 @@ impl Api {
         let revision = v.get("revision").and_then(Value::as_u64).ok_or("нет ревизии плейлиста")?.to_string();
         let at = playlist_remove_index(&v, t)?;
         let mut item = json!({ "id": t.id });
-        if let Some(a) = t.playlist_slot.as_ref().and_then(|slot| slot.album.as_ref()).or(t.album_id.as_ref()) {
+        if let Some(a) = s(v.pointer(&format!("/tracks/{at}/albumId"))).or_else(|| t.album_id.clone()) {
             item["albumId"] = json!(a);
         }
         let diff = json!([{ "op": "delete", "from": at, "to": at + 1, "tracks": [item] }]).to_string();
@@ -1585,7 +2145,8 @@ impl Api {
 
     /// Название (`name`) или описание (`description`) плейлиста.
     pub fn set_playlist_field(&self, uid: &str, kind: &str, field: &str, value: &str) -> Res<()> {
-        self.send(self.req(Method::POST, &format!("/users/{uid}/playlists/{kind}/{field}")).query(&[("value", value)])).map(|_| ())
+        // В строке запроса описание длиннее ~800 букв сервер отбивает с 431, в форме длина не ограничена.
+        self.send(self.req(Method::POST, &format!("/users/{uid}/playlists/{kind}/{field}")).form(&[("value", value)])).map(|_| ())
     }
 
     pub fn delete_playlist(&self, uid: &str, kind: &str) -> Res<()> {
@@ -1644,16 +2205,89 @@ impl Api {
         Ok(out)
     }
 
+    /// Участники записи для окна «О треке».
+    pub fn track_credits(&self, id: &str) -> Res<Vec<(String, String)>> {
+        Ok(parse_credits(&self.get(&format!("/tracks/{id}/credits"), &[])?))
+    }
+
+    /// `tracks/{id}:{albumId}/full-info` (без альбома — `tracks/{id}/full-info`): описание
+    /// и альбом выпуска или главы.
+    pub fn track_full_info(&self, id: &str, album: Option<&str>) -> Res<TrackInfo> {
+        let path = match album {
+            Some(a) => format!("/tracks/{id}:{a}/full-info"),
+            None => format!("/tracks/{id}/full-info"),
+        };
+        let v = self.get(&path, &[])?;
+        let t = v.get("track").unwrap_or(&v);
+        let album = t.pointer("/albums/0");
+        Ok(TrackInfo {
+            short_description: str_of(t, "shortDescription"),
+            album_id: album.and_then(|a| s(a.get("id"))),
+            album_title: album.map(|a| str_of(a, "title")).unwrap_or_default(),
+        })
+    }
+
+    /// Описание выпуска (`tracks/{id}/supplement`), текстом.
+    pub fn track_supplement(&self, id: &str) -> Res<String> {
+        let v = self.get(&format!("/tracks/{id}/supplement"), &[])?;
+        Ok(plain_text(&str_of(&v, "description")))
+    }
+
     // ---------- аудио ----------
 
-    /// Прямая ссылка на аудио: сначала download-info (mp3 до 320), потом get-file-info.
-    pub fn stream_url(&self, track_id: &str) -> Res<String> {
+    /// Что играть и его формат («FLAC», «MP3 320»). При «Превосходном» качестве — lossless, как
+    /// у оригинала (`quality=lossless` в get-file-info); у трека без FLAC — mp3, как раньше.
+    /// Для докачки с середины — [`Self::stream_again`]: подпись живёт недолго, но вариант файла
+    /// остаётся тот, с которого загрузка началась.
+    pub fn stream_url(&self, track_id: &str) -> Res<StreamUrl> {
+        if QUALITY.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            match self.file_info(track_id, "lossless", "flac-mp4,flac") {
+                Ok((codec, url)) if codec.starts_with("flac") => {
+                    return Ok(StreamUrl { url, format: "FLAC".into(), again: Again::File { quality: "lossless", codec } });
+                }
+                Ok(_) => {}
+                Err(e) => crate::config::log(format!("flac {track_id}: {e}")),
+            }
+        }
+        self.mp3_url(track_id)
+    }
+
+    /// Прямая ссылка на mp3 и его формат («MP3 320»): сначала download-info (mp3 до 320),
+    /// потом get-file-info.
+    pub fn mp3_url(&self, track_id: &str) -> Res<StreamUrl> {
         match self.stream_url_legacy(track_id) {
             Ok(u) => Ok(u),
             Err(e1) => self
                 .file_info(track_id, "nq", "mp3,aac,he-aac")
-                .map(|(_, u)| u)
+                .map(|(codec, url)| StreamUrl {
+                    format: codec.replace("he-", "HE-").to_uppercase(),
+                    url,
+                    again: Again::File { quality: "nq", codec },
+                })
                 .map_err(|e2| format!("download-info: {e1}; get-file-info: {e2}")),
+        }
+    }
+
+    /// Новая подпись того же файла, что у `link`. Качество из настроек здесь не читается:
+    /// пока трек качался, его могли сменить, и продолжение с середины другого файла
+    /// сломало бы уже скачанное.
+    pub fn stream_again(&self, track_id: &str, link: &StreamUrl) -> Res<String> {
+        match &link.again {
+            Again::Variant(key) => {
+                let v = self.get(&format!("/tracks/{track_id}/download-info"), &[])?;
+                let arr = v.as_array().ok_or("пустой download-info")?;
+                let pick = find_variant(arr, key).ok_or("вариант файла больше не отдаётся")?;
+                let info_url = pick.get("downloadInfoUrl").and_then(|u| u.as_str()).ok_or("нет downloadInfoUrl")?;
+                self.mp3_from_info(info_url)
+            }
+            Again::File { quality, codec } => {
+                let codecs = if codec.is_empty() { "mp3,aac,he-aac" } else { codec.as_str() };
+                let (got, url) = self.file_info(track_id, quality, codecs)?;
+                if !codec.is_empty() && !got.eq_ignore_ascii_case(codec) {
+                    return Err(format!("докачка получила кодек {got}"));
+                }
+                Ok(url)
+            }
         }
     }
 
@@ -1663,27 +2297,22 @@ impl Api {
         Ok(codec.starts_with("flac").then_some(url))
     }
 
-    fn stream_url_legacy(&self, track_id: &str) -> Res<String> {
+    fn stream_url_legacy(&self, track_id: &str) -> Res<StreamUrl> {
         let v = self.get(&format!("/tracks/{track_id}/download-info"), &[])?;
         let arr = v.as_array().ok_or("пустой download-info")?;
-        let key = |x: &&Value| {
-            (
-                !x.get("preview").and_then(|p| p.as_bool()).unwrap_or(false),
-                x.get("bitrateInKbps").and_then(|b| b.as_u64()).unwrap_or(0),
-            )
+        let pick = pick_variant(arr, QUALITY.load(std::sync::atomic::Ordering::Relaxed)).ok_or("нет вариантов загрузки")?;
+        let key = variant_key(pick);
+        let codec = key.codec.to_uppercase();
+        let format = match key.bitrate {
+            0 => codec,
+            kbps => format!("{codec} {kbps}"),
         };
-let mp3 = || arr.iter().filter(|x| x.get("codec").and_then(|c| c.as_str()) == Some("mp3"));
-        let full = |x: &&Value| !x.get("preview").and_then(|p| p.as_bool()).unwrap_or(false);
-        let bitrate = |x: &&Value| x.get("bitrateInKbps").and_then(|b| b.as_u64()).unwrap_or(0);
-        let pick = match QUALITY.load(std::sync::atomic::Ordering::Relaxed) {
-            2 => mp3().filter(full).min_by_key(bitrate),
-            1 => mp3().filter(full).filter(|x| bitrate(x) <= 192).max_by_key(bitrate),
-            _ => None,
-        }
-        .or_else(|| mp3().max_by_key(key))
-        .or_else(|| arr.iter().max_by_key(key))
-        .ok_or("нет вариантов загрузки")?;
         let info_url = pick.get("downloadInfoUrl").and_then(|u| u.as_str()).ok_or("нет downloadInfoUrl")?;
+        Ok(StreamUrl { url: self.mp3_from_info(info_url)?, format, again: Again::Variant(key) })
+    }
+
+    /// XML одного варианта download-info → прямая ссылка.
+    fn mp3_from_info(&self, info_url: &str) -> Res<String> {
         if !reqwest::Url::parse(info_url).is_ok_and(|u| token_allowed(&u)) {
             return Err("download-info: адрес не на сервере Яндекса".into());
         }
@@ -1691,13 +2320,7 @@ let mp3 = || arr.iter().filter(|x| x.get("codec").and_then(|c| c.as_str()) == So
         if !status.is_success() {
             return Err(format!("download-info HTTP {status}"));
         }
-        let host = xml_tag(&xml, "host")?;
-        let path = xml_tag(&xml, "path")?;
-        let ts = xml_tag(&xml, "ts")?;
-        let sg = xml_tag(&xml, "s")?;
-        let digest = Md5::digest(format!("{MP3_SALT}{}{sg}", path.get(1..).unwrap_or("")).as_bytes());
-        let hash: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        Ok(format!("https://{host}/get-mp3/{hash}/{ts}{path}"))
+        direct_mp3(&xml)
     }
 
     /// Кодек и ссылка из get-file-info.
@@ -1727,14 +2350,28 @@ let mp3 = || arr.iter().filter(|x| x.get("codec").and_then(|c| c.as_str()) == So
     }
 
     /// Скачать файл потоком на диск, без чтения целиком в память. Ссылки уже подписаны — без токена.
-    pub fn download_to(&self, url: &str, path: &std::path::Path) -> Res<u64> {
+    /// Поднятый `stop` прерывает загрузку на следующем куске.
+    pub fn download_to(&self, url: &str, path: &std::path::Path, stop: &std::sync::atomic::AtomicBool) -> Res<u64> {
+        use std::io::{Read as _, Write as _};
         let mut resp = self.http.get(url).send().map_err(|e| format!("сеть: {}", crate::config::chain(&e)))?;
         if !resp.status().is_success() {
             return Err(format!("HTTP {}", resp.status()));
         }
         let expected = resp.content_length();
         let mut f = std::fs::File::create(path).map_err(|e| format!("файл: {e}"))?;
-        let n = std::io::copy(&mut resp, &mut f).map_err(|e| format!("загрузка прервалась: {e}"))?;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut n = 0u64;
+        loop {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(STOPPED.into());
+            }
+            let k = resp.read(&mut buf).map_err(|e| format!("загрузка прервалась: {e}"))?;
+            if k == 0 {
+                break;
+            }
+            f.write_all(&buf[..k]).map_err(|e| format!("файл: {e}"))?;
+            n += k as u64;
+        }
         f.sync_all().map_err(|e| format!("файл: {e}"))?;
         if expected.is_some_and(|e| e != n) {
             return Err(format!("загрузка оборвалась: {n} из {} байт", expected.unwrap_or(0)));
@@ -1744,10 +2381,19 @@ let mp3 = || arr.iter().filter(|x| x.get("codec").and_then(|c| c.as_str()) == So
 
     /// Скачать файл целиком (аудио, обложка). Ссылки уже подписаны — без токена.
     /// Ответ без чтения тела: трек дальше качается по кусочкам.
-    pub fn open(&self, url: &str) -> Res<reqwest::blocking::Response> {
-        let resp = self.http.get(url).send().map_err(|e| format!("сеть: {}", crate::config::chain(&e)))?;
+    /// Аудио с байта `from`. Соединение живёт не дольше `STREAM_TIMEOUT`: зависшее
+    /// загрузчик переоткроет с того места, где оборвалось.
+    pub fn open_from(&self, url: &str, from: u64) -> Res<reqwest::blocking::Response> {
+        let mut req = self.http.get(url).timeout(STREAM_TIMEOUT);
+        if from > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={from}-"));
+        }
+        let resp = req.send().map_err(|e| format!("сеть: {}", crate::config::chain(&e)))?;
         if !resp.status().is_success() {
             return Err(format!("HTTP {}", resp.status()));
+        }
+        if from > 0 && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+            return Err("сервер не отдаёт файл с середины".into());
         }
         Ok(resp)
     }
@@ -1766,6 +2412,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn liked_waves_are_keyed_by_sorted_unique_seeds() {
+        let v = serde_json::json!({ "values": { "likedWaves": { "info": { "revision": 7 }, "values": { "liked": [
+            { "seeds": ["genre:rock"], "timestamp": "2026-11-01T00:00:00Z" },
+            { "seeds": ["mood:calm", "activity:road-trip", "mood:calm"], "timestamp": "2026-11-02T00:00:00Z" },
+            { "timestamp": "2026-11-03T00:00:00Z" }
+        ] } } } });
+        let keys = parse_liked_waves(&v).unwrap();
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains("genre:rock"));
+        assert!(keys.contains("activity:road-trip,mood:calm"));
+        assert_eq!(wave_key(&["mood:calm".into(), "activity:road-trip".into()]), "activity:road-trip,mood:calm");
+        assert!(parse_liked_waves(&serde_json::json!({ "values": {} })).is_none());
+    }
+
+    #[test]
+    fn experiments_on_are_those_in_group_on() {
+        let v = serde_json::json!({
+            "WebNextWaveLikesAndShares": { "group": "on", "value": { "title": "on" } },
+            "WebNextVibeDescription": { "group": "default", "value": { "title": "default" } },
+            "WebNextOther": { "value": { "title": "on" } }
+        });
+        let on = experiments_on(&v);
+        assert!(on.contains("WebNextWaveLikesAndShares"));
+        assert_eq!(on.len(), 1);
+        assert!(experiments_on(&serde_json::json!([])).is_empty());
+    }
+
+    #[test]
+    fn album_label_link_requires_a_numeric_id() {
+        let mut data = serde_json::json!({
+            "id": 1, "title": "Album", "labels": [{"id": 12, "name": "Label"}]
+        });
+        for (id, expected) in [
+            (serde_json::json!(12), Some(12)),
+            (serde_json::json!("12"), Some(12)),
+            (Value::Null, None),
+            (serde_json::json!(0), None),
+            (serde_json::json!("12/other"), None),
+        ] {
+            data["labels"][0]["id"] = id;
+            let album = parse_album(&data).unwrap();
+            assert_eq!(album.label, "Label");
+            assert_eq!(album.label_id.map(NonZeroU64::get), expected);
+        }
+    }
+
+    #[test]
     fn lrc() {
         let l = parse_lrc("[00:04.64] Uh, check\n[00:05.99] \n[01:15.26] Are you listening?\n[01:20.00]");
         assert_eq!(l.len(), 3);
@@ -1776,7 +2469,131 @@ mod tests {
     }
 
     #[test]
+    fn decomposed_artist() {
+        let t = parse_track(&json!({"id": 1, "title": "A", "artists": [
+            {"id": 3, "name": "A & B", "decomposed": [{"id": 9, "name": "без разделителя"}, " & ", {"id": 4, "name": "B"}, ", "]},
+            {"id": 5, "name": "C"}
+        ]})).unwrap();
+        assert_eq!(t.artists, "A & B, C");
+        let parts: Vec<&str> = t.artist_list[0].decomposed.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(parts, ["B"]);
+        assert!(t.artist_list[1].decomposed.is_empty());
+    }
+
+    #[test]
     fn pic_size() {
         assert_eq!(pic("avatars.yandex.net/a/%%", 200), "https://avatars.yandex.net/a/200x200");
+        let promo = "avatars.yandex.net/get-music-feed-promotion/1/a-landing.image/%%";
+        assert_eq!(pic(promo, 356), "https://avatars.yandex.net/get-music-feed-promotion/1/a-landing.image/400x400");
+        assert_eq!(pic(promo, 445), "https://avatars.yandex.net/get-music-feed-promotion/1/a-landing.image/800x800");
+    }
+
+    #[test]
+    fn credits_and_html() {
+        let v = json!({"credits": [
+            {"title": "Исполнитель", "value": "почтисчастье"},
+            {"title": "Автор музыки", "value": ""},
+            {"title": "Лейбл", "value": "Свет и Тени"}]});
+        assert_eq!(
+            parse_credits(&v),
+            vec![("Исполнитель".to_string(), "почтисчастье".to_string()), ("Лейбл".to_string(), "Свет и Тени".to_string())]
+        );
+        assert!(parse_credits(&json!({})).is_empty());
+        assert_eq!(plain_text("<p>Гость &laquo;А&raquo;</p><p>Ведущие: <b>Б</b> &amp; В<br/>Слушайте</p>"), "Гость «А»\nВедущие: Б & В\nСлушайте");
+        assert_eq!(plain_text("просто текст"), "просто текст");
+    }
+
+    #[test]
+    fn album_disks() {
+        let disks = |v: Value| album_tracks(&v).iter().map(|t| t.disk).collect::<Vec<_>>();
+        let t = |id: u32, vol: u32| json!({"id": id, "title": "t", "albums": [{"id": 1, "trackPosition": {"volume": vol, "index": 1}}]});
+        // Один том — без заголовков.
+        assert_eq!(disks(json!({"volumes": [[t(1, 1), t(2, 1)]]})), vec![None, None]);
+        assert_eq!(disks(json!({"volumes": [[t(1, 1), t(2, 1)], [t(3, 2)], [t(4, 3), t(5, 3)]]})), vec![Some(1), None, Some(2), Some(3), None]);
+        // Сезоны подкаста идут с последнего: номер берётся из `trackPosition.volume`.
+        assert_eq!(disks(json!({"volumes": [[t(1, 3)], [t(2, 2), t(3, 2)], [t(4, 1)]]})), vec![Some(3), Some(2), None, Some(1)]);
+        // Без `trackPosition` — номер тома по порядку; пустой том заголовка не получает.
+        let bare = |id: u32| json!({"id": id, "title": "t"});
+        assert_eq!(disks(json!({"volumes": [[bare(1)], [], [bare(2)]]})), vec![Some(1), Some(3)]);
+    }
+
+    #[test]
+    fn track_kind() {
+        let t = |kind: &str| parse_track(&json!({"id": 1, "title": "A", "type": kind})).unwrap();
+        assert!(t("podcast-episode").is_episode());
+        assert!(t("audiobook").is_chapter() && !t("audiobook").is_episode());
+        // Сказка у оригинала — «О треке», не «О главе».
+        assert!(!t("fairy-tale").is_chapter() && !t("fairy-tale").is_episode());
+        assert!(!t("music").is_episode() && !t("music").is_chapter());
+        let plain = parse_track(&json!({"id": 1, "title": "A"})).unwrap();
+        assert!(!plain.is_episode() && !plain.is_chapter());
+    }
+
+    #[test]
+    fn podcast_about_and_dates() {
+        let a = parse_album(&json!({"id": 1, "title": "P", "type": "podcast", "description": "Раз&laquo;два&raquo;<br>три",
+            "contentWarning": "explicit", "labels": [{"id": 7, "name": "L"}, "Без id"]})).unwrap();
+        let about = a.about.unwrap();
+        assert_eq!(about.description, "Раз«два»\nтри");
+        assert!(about.explicit);
+        assert_eq!(about.labels, vec![(NonZeroU64::new(7), "L".to_string()), (None, "Без id".to_string())]);
+        assert!(parse_album(&json!({"id": 1, "title": "A", "type": "album"})).unwrap().about.is_none());
+        let day = |d: &str| parse_track(&json!({"id": 1, "title": "A", "pubDate": d})).unwrap().pub_date;
+        assert_eq!(day("2026-11-24"), chrono::NaiveDate::from_ymd_opt(2026, 11, 24));
+        // С поясом — день по местному времени, как `new Date(pubDate)` у оригинала.
+        let local = chrono::DateTime::parse_from_rfc3339("2026-11-24T12:00:00+00:00").unwrap().with_timezone(&chrono::Local).date_naive();
+        assert_eq!(day("2026-11-24T12:00:00+00:00"), Some(local));
+        assert_eq!(day("вчера"), None);
+    }
+
+    #[test]
+    fn cutout_like_vibe_page() {
+        let artist = json!({"id": 2, "name": "B", "cutoutCover": {"uri": "avatars.yandex.net/artist/%%"}});
+        // Сначала фото релиза, иначе фото главного исполнителя; размер orig.
+        let release = parse_track(&json!({"id": 1, "title": "A", "artists": [artist], "cutoutCover": {"uri": "avatars.yandex.net/release/%%"}})).unwrap();
+        assert_eq!(release.cutout_url().as_deref(), Some("https://avatars.yandex.net/release/orig"));
+        let own = parse_track(&json!({"id": 1, "title": "A", "artists": [artist]})).unwrap();
+        assert_eq!(own.cutout_url().as_deref(), Some("https://avatars.yandex.net/artist/orig"));
+        // Без главного исполнителя фото нет.
+        let none = parse_track(&json!({"id": 1, "title": "A", "cutoutCover": {"uri": "avatars.yandex.net/release/%%"}})).unwrap();
+        assert_eq!(none.cutout_url(), None);
+    }
+
+    fn variants() -> Vec<Value> {
+        vec![
+            json!({"codec": "mp3", "bitrateInKbps": 320, "preview": true, "downloadInfoUrl": "https://storage.mds.yandex.net/preview"}),
+            json!({"codec": "mp3", "bitrateInKbps": 64, "preview": false, "downloadInfoUrl": "https://storage.mds.yandex.net/low"}),
+            json!({"codec": "mp3", "bitrateInKbps": 192, "preview": false, "downloadInfoUrl": "https://storage.mds.yandex.net/mid"}),
+            json!({"codec": "mp3", "bitrateInKbps": 320, "preview": false, "downloadInfoUrl": "https://storage.mds.yandex.net/high"}),
+        ]
+    }
+
+    #[test]
+    fn quality_picks_bitrate_and_resume_keeps_that_variant() {
+        let arr = variants();
+        assert_eq!(pick_variant(&arr, 0).unwrap()["downloadInfoUrl"], "https://storage.mds.yandex.net/high");
+        assert_eq!(pick_variant(&arr, 1).unwrap()["downloadInfoUrl"], "https://storage.mds.yandex.net/mid");
+        assert_eq!(pick_variant(&arr, 2).unwrap()["downloadInfoUrl"], "https://storage.mds.yandex.net/low");
+        let key = variant_key(pick_variant(&arr, 0).unwrap());
+        // Список пришёл в другом порядке, в настройках уже другое качество.
+        let later = [
+            json!({"codec": "mp3", "bitrateInKbps": 64, "preview": false, "downloadInfoUrl": "https://storage.mds.yandex.net/low-2"}),
+            json!({"codec": "mp3", "bitrateInKbps": 320, "preview": false, "downloadInfoUrl": "https://storage.mds.yandex.net/high-2"}),
+            json!({"codec": "aac", "bitrateInKbps": 320, "preview": false, "downloadInfoUrl": "https://storage.mds.yandex.net/aac"}),
+        ];
+        let again = find_variant(&later, &key).unwrap();
+        assert_eq!(again["bitrateInKbps"], 320);
+        assert_eq!(again["codec"], "mp3");
+        assert_eq!(pick_variant(&later, 2).unwrap()["downloadInfoUrl"], "https://storage.mds.yandex.net/low-2");
+        assert!(find_variant(&later[..1], &key).is_none());
+    }
+
+    #[test]
+    fn direct_mp3_keeps_host_path_and_ts() {
+        let xml = "<download-info><host>storage.mds.yandex.net</host><path>/x/y</path><ts>1700000000</ts><s>abc</s></download-info>";
+        let url = direct_mp3(xml).unwrap();
+        assert!(url.starts_with("https://storage.mds.yandex.net/get-mp3/"), "{url}");
+        assert!(url.ends_with("/1700000000/x/y"), "{url}");
+        assert_eq!(url, direct_mp3(xml).unwrap());
     }
 }

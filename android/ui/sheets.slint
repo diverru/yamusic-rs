@@ -65,7 +65,7 @@ component RoundItem inherits Rectangle {
 /// Меню «⋮» трека из списка.
 export component TrackSheet inherits Sheet {
     open <=> Pages.menu-open;
-    panel-height: 676px;
+    panel-height: 772px;
     Cover {
         x: 16px;
         y: 38.4px;
@@ -178,6 +178,15 @@ export component TrackSheet inherits Sheet {
     }
     MenuItem {
         y: 400px;
+        icon: Now.icons.download;
+        text: "Скачать";
+        clicked => {
+            root.open = false;
+            Pages.menu-action(9);
+        }
+    }
+    MenuItem {
+        y: 448px;
         icon: Now.icons.add;
         text: "Добавить в плейлист";
         clicked => {
@@ -186,7 +195,7 @@ export component TrackSheet inherits Sheet {
         }
     }
     MenuItem {
-        y: 448px;
+        y: 496px;
         icon: Now.icons.album;
         text: "Перейти к альбому";
         clicked => {
@@ -195,7 +204,7 @@ export component TrackSheet inherits Sheet {
         }
     }
     MenuItem {
-        y: 496px;
+        y: 544px;
         icon: Now.icons.listeners;
         text: "Перейти к исполнителю";
         clicked => {
@@ -203,18 +212,27 @@ export component TrackSheet inherits Sheet {
             Pages.menu-action(7);
         }
     }
+    MenuItem {
+        y: 592px;
+        icon: Now.icons.info;
+        text: "О треке";
+        clicked => {
+            root.open = false;
+            Pages.menu-action(10);
+        }
+    }
     Rectangle {
         x: 16px;
-        y: 556px;
+        y: 652px;
         width: parent.width - 32px;
         height: 1px;
         background: T.fg.with-alpha(0.10);
     }
     MenuItem {
-        y: 564px;
+        y: 660px;
         icon: Now.icons.dislike;
-        text: "Не нравится";
-        grey: true;
+        text: Pages.menu-disliked ? "Убрать из «Не нравится»" : "Не нравится";
+        grey: !Pages.menu-disliked;
         clicked => {
             root.open = false;
             Pages.menu-action(8);
@@ -277,6 +295,69 @@ export component PickSheet inherits Sheet {
     }
 }
 
+/// «О треке»: название, исполнители и участники записи.
+export component AboutSheet inherits Sheet {
+    open <=> Pages.about-open;
+    panel-height: 150px + max(1, Pages.about-roles.length) * 60px;
+    Text {
+        x: 16px;
+        y: 30px;
+        text: "О треке";
+        color: T.fg;
+        font-size: 22px;
+        font-weight: 700;
+    }
+    Text {
+        x: 16px;
+        y: 70px;
+        width: parent.width - 32px;
+        text: Pages.about-title;
+        color: T.fg;
+        font-size: 17px;
+        font-weight: 500;
+        overflow: elide;
+    }
+    Text {
+        x: 16px;
+        y: 94px;
+        width: parent.width - 32px;
+        text: Pages.about-artists;
+        color: T.fg.with-alpha(0.55);
+        font-size: 15px;
+        overflow: elide;
+    }
+    if Pages.about-roles.length == 0: Text {
+        x: 16px;
+        y: 134px;
+        width: parent.width - 32px;
+        text: Pages.about-status;
+        color: T.fg.with-alpha(0.55);
+        font-size: 15px;
+    }
+    for role[i] in Pages.about-roles: Rectangle {
+        y: 130px + i * 60px;
+        height: 60px;
+        Text {
+            x: 16px;
+            y: 8px;
+            width: parent.width - 32px;
+            text: role;
+            color: T.fg.with-alpha(0.55);
+            font-size: 13px;
+            overflow: elide;
+        }
+        Text {
+            x: 16px;
+            y: 28px;
+            width: parent.width - 32px;
+            text: Pages.about-names[i];
+            color: T.fg;
+            font-size: 17px;
+            overflow: elide;
+        }
+    }
+}
+
 export component ArtistsSheet inherits Sheet {
     open <=> Pages.artists-open;
     panel-height: 112px + Pages.artist-names.length * 56px;
@@ -313,7 +394,7 @@ export component ArtistsSheet inherits Sheet {
 export component MenuSheet inherits Sheet {
     callback lyrics();
     callback playlists();
-    panel-height: 668px;
+    panel-height: 764px;
 
     Cover {
         x: 16px;
@@ -440,6 +521,15 @@ export component MenuSheet inherits Sheet {
     }
     MenuItem {
         y: 459.4px;
+        icon: Now.icons.download;
+        text: "Скачать";
+        clicked => {
+            root.open = false;
+            Now.download();
+        }
+    }
+    MenuItem {
+        y: 507.4px;
         icon: Now.icons.add;
         text: "Добавить в плейлист";
         clicked => {
@@ -448,7 +538,7 @@ export component MenuSheet inherits Sheet {
         }
     }
     if Now.has-lyrics: MenuItem {
-        y: 507.4px;
+        y: 555.4px;
         icon: Now.icons.text;
         text: "Показать текст песни";
         clicked => {
@@ -456,21 +546,88 @@ export component MenuSheet inherits Sheet {
             root.lyrics();
         }
     }
+    MenuItem {
+        y: Now.has-lyrics ? 603.4px : 555.4px;
+        icon: Now.icons.info;
+        text: "О треке";
+        clicked => {
+            root.open = false;
+            Pages.about-current();
+        }
+    }
     Rectangle {
         x: 16px;
-        y: 572px;
+        y: 668px;
         width: parent.width - 32px;
         height: 1px;
         background: T.fg.with-alpha(0.10);
     }
     MenuItem {
-        y: 579.5px;
+        y: 675.5px;
         icon: Now.icons.dislike;
         text: "Не нравится";
         grey: true;
         clicked => {
             root.open = false;
             Now.dislike();
+        }
+    }
+}
+
+component SortItem inherits Rectangle {
+    in property <string> text;
+    in property <int> value;
+    height: 56px;
+    Text {
+        x: 16px;
+        text: root.text;
+        color: T.fg.with-alpha(0.90);
+        font-size: 16px;
+        vertical-alignment: center;
+    }
+    if Pages.sort == root.value: Image {
+        x: parent.width - 40px;
+        width: 24px;
+        height: 24px;
+        source: Now.icons.check;
+        colorize: T.fg;
+    }
+    TouchArea {
+        clicked => {
+            Pages.sort = root.value;
+            Pages.sort-open = false;
+            Pages.sort-picked(root.value);
+        }
+    }
+}
+
+/// Сортировка «Моих плейлистов», как шторка оригинала.
+export component SortSheet inherits Sheet {
+    open <=> Pages.sort-open;
+    panel-height: 288px;
+    Text {
+        y: 30px;
+        width: parent.width;
+        text: "Сортировка";
+        color: T.fg;
+        font-family: "YS Music Headline";
+        font-weight: 700;
+        font-size: 22px;
+        horizontal-alignment: center;
+    }
+    Rectangle {
+        x: 12px;
+        y: 84px;
+        width: parent.width - 24px;
+        height: 170px;
+        border-radius: 12px;
+        background: T.fg.with-alpha(0.06);
+        VerticalLayout {
+            SortItem { text: "По дате добавления"; value: 0; }
+            Rectangle { height: 1px; background: T.fg.with-alpha(0.08); }
+            SortItem { text: "Недавно обновлённые"; value: 1; }
+            Rectangle { height: 1px; background: T.fg.with-alpha(0.08); }
+            SortItem { text: "По алфавиту"; value: 2; }
         }
     }
 }

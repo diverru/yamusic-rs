@@ -115,6 +115,9 @@ component Poster inherits Rectangle {
         width: 400px;
         height: 400px;
         border-radius: Theme.radius-size-m;
+        // Slint 1.19 отбрасывает тень только от фона, обложка внутри её не даёт. Под загруженной
+        // обложкой фон не виден; заглушка полупрозрачная, под ней фона нет.
+        background: App.cover-big.width > 0 ? #000000 : transparent;
         drop-shadow-blur: 24px;
         drop-shadow-offset-y: 4px;
         drop-shadow-color: #00000052;
@@ -136,6 +139,17 @@ component Poster inherits Rectangle {
                 ink: App.fs-mode == 1 ? #ffffff : #ffffff80;
                 clicked => { App.fs-mode = App.fs-mode == 1 ? 0 : 1; }
             }
+            // «Перемешать» слева, зеркально к повтору, как в SonataFullscreenControlsDesktop
+            // оригинала; в волне её нет (canShuffle).
+            if !App.is-wave: RoundButton {
+                x: 60px;
+                y: 180px;
+                size: 40px;
+                icon: Icons.shuffle-small;
+                icon-size: 20px;
+                ink: App.shuffle ? Theme.controls-color-primary-default-enabled : #ffffff80;
+                clicked => { App.toggle-shuffle(); }
+            }
             RoundButton { x: 116px; y: 178px; size: 44px; icon: Icons.prev-small; icon-size: 20px; enabled: App.can-prev; clicked => { App.prev(); } }
             Rectangle {
                 x: 166px;
@@ -155,7 +169,6 @@ component Poster inherits Rectangle {
                 size: 40px;
                 icon: App.repeat == 2 ? Icons.repeat-one-small : Icons.repeat-small;
                 icon-size: 20px;
-                enabled: !App.is-wave;
                 ink: App.repeat > 0 ? Theme.controls-color-primary-default-enabled : #ffffff80;
                 clicked => { App.cycle-repeat(); }
             }
@@ -466,6 +479,17 @@ export component FullscreenPlayer inherits Rectangle {
     property <bool> side: App.fs-mode != 0;
     property <length> py: (self.height - 510px) / 2;
 
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(e) => {
+            if e.text == Key.Escape {
+                App.fullscreen = false;
+                return accept;
+            }
+            reject
+        }
+    }
+
     // Движение мыши показывает строки текста выше текущей.
     TouchArea {
         changed mouse-x => { if App.fs-mode == 2 { App.lyrics-mouse(); } }
@@ -515,7 +539,6 @@ export component FullscreenPlayer inherits Rectangle {
                 artists: App.artists,
                 duration: App.format-time(App.duration),
                 cover: App.cover,
-                liked: App.liked,
                 explicit: App.track-explicit,
                 available: true,
             };

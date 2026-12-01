@@ -3,10 +3,11 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, SetProcessWorkingSetSize};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows_sys::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
@@ -26,6 +27,11 @@ fn handle(w: &slint::Window) -> isize {
         _ => 0,
     })
     .unwrap_or(0)
+}
+
+/// Нулевой, пока окна нет.
+pub fn raw_handle(w: &slint::Window) -> HWND {
+    h(handle(w))
 }
 
 /// Окно уже создано: winit делает это не сразу после `show()`.
@@ -52,13 +58,110 @@ pub fn is_shown(w: &slint::Window) -> bool {
     hwnd != 0 && is_visible(hwnd)
 }
 
+pub fn minimize(w: &slint::Window) {
+    w.set_minimized(true);
+}
+
 pub fn is_minimized(w: &slint::Window) -> bool {
     is_iconic(handle(w))
+}
+
+/// Настоящее состояние окна, включая Windows Snap и Win+стрелки.
+pub fn is_maximized(w: &slint::Window) -> bool {
+    unsafe { IsZoomed(h(handle(w))) != 0 }
+}
+
+/// Мини-плееру не нужны Snap, разворачивание и системные края изменения размера.
+/// Меняем и флаги winit, и уже созданное окно, чтобы следующая смена свойств их не вернула.
+pub fn set_mini_mode(w: &slint::Window, mini: bool) {
+    use slint::winit_030::{winit::{platform::windows::WindowExtWindows, window::WindowButtons}, WinitWindowAccessor};
+    w.with_winit_window(|ww| {
+        if mini {
+            ww.set_maximized(false);
+        }
+        ww.set_resizable(!mini);
+        ww.set_enabled_buttons(if mini { WindowButtons::CLOSE | WindowButtons::MINIMIZE } else { WindowButtons::all() });
+        ww.set_skip_taskbar(mini);
+    });
+    let hwnd = handle(w);
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let style = GetWindowLongPtrW(h(hwnd), GWL_STYLE) as u32;
+        let snap = WS_THICKFRAME | WS_MAXIMIZEBOX;
+        let wanted = if mini { style & !snap } else { style | snap };
+        if wanted != style {
+            SetWindowLongPtrW(h(hwnd), GWL_STYLE, wanted as isize);
+            SetWindowPos(h(hwnd), null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+}
+
+/// Системное перетаскивание без внутреннего флага winit, который застревает после Snap.
+/// Развёрнутое окно восстанавливаем под курсором перед началом движения.
+pub fn start_move(w: &slint::Window) {
+    let hwnd = handle(w);
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        if IsZoomed(h(hwnd)) != 0 {
+            let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+            wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            let mut rect: RECT = std::mem::zeroed();
+            if GetWindowPlacement(h(hwnd), &mut wp) != 0 && GetWindowRect(h(hwnd), &mut rect) != 0 {
+                let normal = wp.rcNormalPosition;
+                let (width, height) = (normal.right - normal.left, normal.bottom - normal.top);
+                if width > 0 && height > 0 {
+                    let ratio = ((pt.x - rect.left) as f64 / (rect.right - rect.left).max(1) as f64).clamp(0.0, 1.0);
+                    let x = pt.x - (ratio * width as f64) as i32;
+                    let y = pt.y - 16;
+                    ShowWindow(h(hwnd), SW_RESTORE);
+                    SetWindowPos(h(hwnd), null_mut(), x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
+        }
+        ReleaseCapture();
+        let lp = (((pt.y as u32) & 0xFFFF) << 16) | ((pt.x as u32) & 0xFFFF);
+        PostMessageW(h(hwnd), WM_NCLBUTTONDOWN, HTCAPTION as usize, lp as isize);
+    }
+}
+
+/// Направления 0..7 соответствуют краям и углам в интерфейсе.
+pub fn start_resize(w: &slint::Window, dir: i32) {
+    let hwnd = handle(w);
+    if hwnd == 0 {
+        return;
+    }
+    let code = [HTTOP, HTTOPRIGHT, HTRIGHT, HTBOTTOMRIGHT, HTBOTTOM, HTBOTTOMLEFT, HTLEFT, HTTOPLEFT]
+        [dir.clamp(0, 7) as usize];
+    unsafe {
+        ReleaseCapture();
+        PostMessageW(h(hwnd), WM_NCLBUTTONDOWN, code as usize, 0);
+    }
 }
 
 /// Масштаб монитора, на котором окно.
 pub fn scale(w: &slint::Window) -> f32 {
     dpi_scale(handle(w))
+}
+
+/// Сколько логических пикселей даёт щелчок колёсика — как у Chromium оригинала
+/// (`WebMouseWheelEventBuilder`): 100/3 px на строку, строк за щелчок — из настройки Windows
+/// (по умолчанию 3, то есть 100 px), по горизонтали — знаков за щелчок (по умолчанию 1).
+/// `None` при настройке «на один экран»: Chromium тогда листает страницами, здесь шаг остаётся
+/// шагом Slint.
+pub fn wheel_px(horizontal: bool) -> Option<f32> {
+    let (action, default) = if horizontal { (SPI_GETWHEELSCROLLCHARS, 1) } else { (SPI_GETWHEELSCROLLLINES, 3) };
+    let mut n: u32 = default;
+    if unsafe { SystemParametersInfoW(action, 0, &mut n as *mut u32 as *mut c_void, 0) } == 0 {
+        n = default;
+    }
+    // WHEEL_PAGESCROLL
+    (n != u32::MAX).then(|| n as f32 * 100.0 / 3.0)
 }
 
 pub fn wide(s: &str) -> Vec<u16> {
@@ -250,10 +353,37 @@ pub fn release_memory() {
     trim_memory();
 }
 
+/// Предпочитаемые языки интерфейса Windows по порядку («en-US», «ru-RU»): из них Chromium
+/// оригинала собирает `navigator.languages`.
+pub fn preferred_languages() -> Vec<String> {
+    use windows_sys::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
+    let (mut count, mut len) = (0u32, 0u32);
+    // SAFETY: сначала спрашиваем длину списка, потом даём буфер ровно такой длины.
+    unsafe {
+        if GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, null_mut(), &mut len) == 0 || len == 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u16; len as usize];
+        if GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, buf.as_mut_ptr(), &mut len) == 0 {
+            return Vec::new();
+        }
+        buf.split(|c| *c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()
+    }
+}
+
 /// Светлая ли тема Windows для приложений.
 pub fn system_light_theme() -> bool {
+    light_theme("AppsUseLightTheme")
+}
+
+/// Тема панели задач и её миниатюр, она бывает не такой, как у окон.
+pub fn taskbar_light_theme() -> bool {
+    light_theme("SystemUsesLightTheme")
+}
+
+fn light_theme(name: &str) -> bool {
     let path = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-    let name = wide("AppsUseLightTheme");
+    let name = wide(name);
     let mut value: u32 = 1;
     let mut size = 4u32;
     unsafe {
@@ -349,16 +479,38 @@ pub fn hostname() -> Option<String> {
 
 /// Скопировать текст в буфер обмена.
 pub fn copy_text(text: &str) {
-    use std::io::Write as _;
-    use std::os::windows::process::CommandExt;
-    if let Ok(mut child) = std::process::Command::new("clip")
-        .creation_flags(0x0800_0000)
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-    {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    const CF_UNICODETEXT: u32 = 13;
+    let data = wide(text);
+    unsafe {
+        // Буфер может быть на миг занят другой программой.
+        let opened = (0..10).any(|_| {
+            let ok = OpenClipboard(null_mut()) != 0;
+            if !ok {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            ok
+        });
+        if !opened {
+            return;
         }
-        let _ = child.wait();
+        EmptyClipboard();
+        let mem = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2);
+        if !mem.is_null() {
+            let dst = GlobalLock(mem);
+            // После удачного SetClipboardData памятью владеет система.
+            if dst.is_null() {
+                GlobalFree(mem);
+            } else {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), dst.cast::<u16>(), data.len());
+                GlobalUnlock(mem);
+                if SetClipboardData(CF_UNICODETEXT, mem).is_null() {
+                    GlobalFree(mem);
+                }
+            }
+        }
+        CloseClipboard();
     }
 }
