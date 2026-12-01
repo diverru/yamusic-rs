@@ -31,7 +31,7 @@ pub fn start(ui: &App, api: Arc<Api>, images: Images) {
         *h.borrow_mut() = Some(Home { ui: ui.as_weak(), images, blobs: Blobs::default(), wheel: Vec::new() });
     });
     std::thread::spawn(move || {
-        let wheel = api.wheel();
+        let wheel = api.wheel(&[]);
         let _ = slint::invoke_from_event_loop(move || match wheel {
             Ok(items) => {
                 with_home(|h| h.set_wheel(items));
@@ -74,7 +74,7 @@ impl Home {
         ui.set_wheel(ModelRc::from(model));
         // У оригинала по центру вторая карточка, первая выглядывает слева.
         if items.len() > 1 {
-            ui.set_wheel_offset(-ui.get_wheel_spacing());
+            ui.set_wheel_offset(ui.get_wheel_home());
         }
         self.wheel = items;
     }

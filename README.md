@@ -11,6 +11,7 @@
 ![Linux бета](https://img.shields.io/badge/Linux-%D0%B1%D0%B5%D1%82%D0%B0-2b2b30?labelColor=1c1c1f)
 ![macOS 11+](https://img.shields.io/badge/macOS-11%2B-2b2b30?labelColor=1c1c1f)
 ![Android бета](https://img.shields.io/badge/Android-%D0%B1%D0%B5%D1%82%D0%B0-2b2b30?labelColor=1c1c1f)
+[![Поддержать](https://img.shields.io/badge/%D0%BF%D0%BE%D0%B4%D0%B4%D0%B5%D1%80%D0%B6%D0%B0%D1%82%D1%8C-CloudTips-ffd60a?labelColor=1c1c1f)](https://pay.cloudtips.ru/p/befb620d)
 [![GPL-3.0](https://img.shields.io/badge/%D0%BB%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-GPL--3.0-2b2b30?labelColor=1c1c1f)](LICENSE)
 
 [Скачать](https://github.com/SpolzerMod/yamusic-rs/releases/latest) ·
@@ -312,6 +313,11 @@ API Яндекса неофициальный и может меняться б�
 
 ## Как помочь
 
+### Поддержать рублём
+
+RS бесплатный и без рекламы. Если он вам пригодился, можно закинуть на развитие через
+[CloudTips](https://pay.cloudtips.ru/p/befb620d), от 49 ₽. Деньги пойдут на RS и следующие открытые проекты.
+
 ### Сообщить об ошибке
 
 Откройте [issue](https://github.com/SpolzerMod/yamusic-rs/issues/new/choose) и напишите:
@@ -357,7 +363,7 @@ API Яндекса неофициальный и может меняться б�
 
 ### Сборка
 
-Нужен Rust 1.92 или новее (`rustup update stable`). Дальше на любой системе одинаково:
+Нужен Rust 1.95 или новее (`rustup update stable`). Дальше на любой системе одинаково:
 
 ```bash
 git clone https://github.com/SpolzerMod/yamusic-rs
@@ -511,7 +517,7 @@ uses about 65 MB in one process.
 - **Privacy:** the token is encrypted with Windows DPAPI or kept in the Linux keyring (Secret Service)
   or the macOS Keychain, and only sent over HTTPS to `yandex.ru` / `yandex.net`. Besides Yandex, the
   app only talks to the local Discord client (optional status, not on macOS). There is no telemetry.
-- **Build:** Rust 1.92+, then `cargo build --release`. On Windows you need MSVC Build Tools with the
+- **Build:** Rust 1.95+, then `cargo build --release`. On Windows you need MSVC Build Tools with the
   Windows SDK, on Linux a C toolchain and the `-dev` packages listed in the Russian section above.
 - **Bugs:** open an [issue](https://github.com/SpolzerMod/yamusic-rs/issues/new/choose) with the app
   version, your OS version (on Linux also the distro and desktop) and the last lines of
@@ -519,6 +525,7 @@ uses about 65 MB in one process.
   `~/Library/Application Support/yamusic-rs/log.txt` on macOS). Security
   problems go to [Report a vulnerability](https://github.com/SpolzerMod/yamusic-rs/security/advisories/new),
   not to public issues.
+- **Support:** if the app is useful to you, you can [send a tip via CloudTips](https://pay.cloudtips.ru/p/befb620d).
 
 The code is released under the [GNU GPL v3](LICENSE): forks you distribute must stay open source
 under the same license. This project is not affiliated with or endorsed by Yandex. All trademarks

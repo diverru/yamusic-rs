@@ -3,13 +3,16 @@
 use crate::api::{self, Api, Track};
 use crate::config::log;
 use crate::landing::{self, LBlock, LCard};
-use crate::player::{After, Cmd, ListKind, Player, Source};
+use crate::player::{After, Cmd, ListKind, Player, Shared, Source};
 use crate::{now, sys, App, Icons, PBlock, PCard, PPage, PRow, Pages, IMAGES};
+use chrono::{Datelike, NaiveDate};
 use serde_json::Value;
 use slint::{Color, ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -53,6 +56,7 @@ enum Key {
     Search,
     Results(String),
     Landing(String, usize, String),
+    Tag(String),
     Artist(String),
     ArtistTracks(String),
     ArtistAlbums(String),
@@ -96,6 +100,11 @@ struct Block {
     text: String,
     bg: Option<[u8; 3]>,
     liked: bool,
+    disliked: bool,
+    /// Отмечать популярные треки молнией: в альбомах и плейлистах.
+    best: bool,
+    /// Выпуски подкаста: под названием дата.
+    dates: bool,
 }
 
 impl Block {
@@ -137,6 +146,8 @@ struct PageData {
     title: String,
     overlay: bool,
     has_search: bool,
+    /// «Мои плейлисты» как есть, чтобы пересортировать вкладки без запроса.
+    playlists: Vec<(String, Vec<api::Playlist>)>,
     head: Vec<Block>,
     /// Вкладки страницы («Популярное / История»): полоса вкладок встаёт после head.
     tabs: Vec<(String, Vec<Block>)>,
@@ -157,6 +168,20 @@ impl PageData {
         out
     }
 
+    /// Треки, которые играет кнопка «Слушать».
+    fn tracks(&self) -> &[Track] {
+        let blocks = self.head.iter().chain(self.tabs.iter().flat_map(|t| &t.1));
+        blocks.filter(|b| matches!(b.kind, TRACKS | NUMBERED)).map(|b| b.tracks.as_slice()).next().unwrap_or_default()
+    }
+
+    /// Играет трек с этой страницы, у исполнителя — его волна.
+    fn is_playing(&self, now: &Shared) -> bool {
+        match &self.entity {
+            Entity::Artist(id) => matches!(&now.source, Source::Seed { station, .. } if station.strip_prefix("artist:") == Some(id)),
+            _ => now.track.as_ref().is_some_and(|now| self.tracks().iter().any(|t| t.id == now.id)),
+        }
+    }
+
     fn visible_mut(&mut self, i: usize) -> Option<&mut Block> {
         let n = self.head.len();
         if i < n {
@@ -174,6 +199,37 @@ struct Entry {
     error: String,
     scroll: f32,
     blocks: Rc<VecModel<PBlock>>,
+    parts: Vec<Part>,
+}
+
+/// Сколько треков в одной части списка: ListView создаёт только видимые части.
+const PART_ROWS: usize = 40;
+/// Сколько карточек в одной части сетки.
+const PART_CARDS: usize = 12;
+
+/// Блок на экране: блок страницы `block` и его треки или карточки сетки `rows`. Длинный список
+/// режется на части, иначе «Мне нравится» на тысячи треков создаёт все строки сразу.
+struct Part {
+    block: usize,
+    rows: Range<usize>,
+    loaded: bool,
+}
+
+fn parts_of(block: usize, b: &Block) -> Vec<Part> {
+    let (n, step) = match b.kind {
+        TRACKS | NUMBERED => (b.tracks.len(), PART_ROWS),
+        GRID => (b.shown_cards().len(), PART_CARDS),
+        _ => (b.tracks.len(), usize::MAX),
+    };
+    if n <= step {
+        return vec![Part { block, rows: 0..n, loaded: false }];
+    }
+    (0..n).step_by(step).map(|s| Part { block, rows: s..(s + step).min(n), loaded: false }).collect()
+}
+
+/// На сколько частей от показанной остаются картинки. Часть сетки занимает почти весь экран.
+fn keep_parts(kind: i32) -> usize {
+    if kind == GRID { 2 } else { 10 }
 }
 
 struct St {
@@ -217,15 +273,33 @@ pub fn start(ui: &App, api: Arc<Api>, player: Player) {
     let p = ui.global::<Pages>();
     p.on_back(back);
     p.on_open_search(|| push(Key::Search));
-    p.on_card(|b, i| card(b as usize, i as usize));
-    p.on_track(|b, i| track(b as usize, i as usize));
-    p.on_more(|b| more(b as usize));
-    p.on_chip(|b, i| chip(b as usize, i as usize));
-    p.on_action(|b, n| action(b as usize, n));
+    p.on_card(|b, i| {
+        let (b, first) = part(b);
+        card(b, first + i as usize);
+    });
+    p.on_track(|b, i| {
+        let (b, first) = part(b);
+        track(b, first + i as usize)
+    });
+    p.on_appeared(|b| {
+        with(|s| s.load_part(b as usize));
+    });
+    p.on_more(|b| more(part(b).0));
+    p.on_chip(|b, i| chip(part(b).0, i as usize));
+    p.on_sort_picked(sort_picked);
+    p.on_action(|b, n| action(part(b).0, n));
     p.on_search_edited(|t| search_edited(t.to_string(), Duration::from_millis(450)));
     p.on_search_submit(|t| search_edited(t.to_string(), Duration::ZERO));
-    p.on_menu(|b, i| menu(b as usize, i as usize));
+    p.on_menu(|b, i| {
+        let (b, first) = part(b);
+        menu(b, first + i as usize)
+    });
     p.on_menu_action(menu_action);
+    p.on_about_current(|| {
+        if let Some(t) = with(|s| s.player.state().track).flatten() {
+            about(&t);
+        }
+    });
     p.on_pick(|i| pick(i as usize));
     p.on_pick_artist(|i| {
         if let Some(id) = ARTIST_IDS.with(|ids| ids.borrow().get(i as usize).cloned()) {
@@ -290,6 +364,7 @@ fn back() {
         if let Some(ui) = s.ui.upgrade() {
             ui.invoke_refocus();
         }
+        IMAGES.with(|images| images.cancel_pending());
         if s.stack.len() > 1 {
             s.stack.pop();
             s.show();
@@ -309,14 +384,18 @@ impl St {
         let Some(ui) = self.ui.upgrade() else { return };
         if let Some(top) = self.stack.last_mut() {
             top.scroll = ui.global::<Pages>().get_scroll();
+            // Модели и картинки закрытой страницы соберутся заново при возврате.
+            top.blocks = Rc::new(VecModel::default());
+            top.parts.clear();
         }
+        IMAGES.with(|images| images.cancel_pending());
         if key == Key::Search {
             ui.global::<Pages>().set_query("".into());
         }
         self.serial += 1;
         let id = self.serial;
         let cached = self.cache.get(&key).cloned();
-        self.stack.push(Entry { id, key: key.clone(), data: cached.clone(), error: String::new(), scroll: 0.0, blocks: Rc::new(VecModel::default()) });
+        self.stack.push(Entry { id, key: key.clone(), data: cached.clone(), error: String::new(), scroll: 0.0, blocks: Rc::new(VecModel::default()), parts: Vec::new() });
         self.show();
         if cached.is_some() && !matches!(key, Key::Collection | Key::Likes | Key::LikedArtists | Key::Dislikes | Key::Playlists | Key::Albums | Key::History) {
             return;
@@ -369,24 +448,22 @@ impl St {
             if let (Entity::Artist(id), Some(h)) = (&d.entity, d.head.first_mut()) {
                 if h.kind == ARTIST_HEAD {
                     h.liked = now::artist_liked(id);
+                    h.disliked = now::artist_disliked(id);
                 }
             }
         }
         let icons = ui.get_icons();
-        let scale = ui.window().scale_factor();
-        let blocks: Vec<PBlock> = e.data.as_ref().map(|d| d.visible().into_iter().map(|b| pblock(b, &icons)).collect()).unwrap_or_default();
+        let visible = e.data.as_ref().map(|d| d.visible()).unwrap_or_default();
+        e.parts = visible.iter().enumerate().flat_map(|(i, b)| parts_of(i, b)).collect();
+        let blocks: Vec<PBlock> = e.parts.iter().map(|p| pblock(visible[p.block], p.rows.clone(), &icons)).collect();
         e.blocks = Rc::new(VecModel::from(blocks));
-        if let Some(d) = &e.data {
-            for (i, b) in d.visible().into_iter().enumerate() {
-                load_block_images(&e.blocks, i, b, scale);
-            }
-        }
         let d = e.data.as_ref();
         pages.set_page(PPage {
             title: d.map(|d| d.title.clone()).unwrap_or_else(|| title_of(&e.key)).into(),
             overlay: d.is_some_and(|d| d.overlay),
             search: matches!(e.key, Key::Search),
             has_search: d.is_some_and(|d| d.has_search),
+            has_sort: d.is_some_and(|d| !d.playlists.is_empty()),
             root: is_root,
             loading: e.data.is_none() && e.error.is_empty(),
             error: e.error.clone().into(),
@@ -394,10 +471,44 @@ impl St {
         });
         pages.set_scroll(e.scroll);
         pages.set_shown(true);
+        self.sync_here(&self.player.state());
+    }
+
+    /// Играет ли открытая страница: на кнопке «Слушать» тогда пауза.
+    fn sync_here(&self, now: &Shared) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let here = self.top().and_then(|e| e.data.as_ref()).is_some_and(|d| d.is_playing(now));
+        ui.global::<Pages>().set_here(here);
     }
 
     fn top(&self) -> Option<&Entry> {
         self.stack.last()
+    }
+
+    /// Блок страницы и сдвиг его треков для блока на экране.
+    fn part(&self, shown: usize) -> (usize, usize) {
+        self.top().and_then(|e| e.parts.get(shown)).map_or((shown, 0), |p| (p.block, p.rows.start))
+    }
+
+    /// Картинки части грузятся, когда она впервые попала на экран.
+    fn load_part(&mut self, shown: usize) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let scale = ui.window().scale_factor();
+        let icons = ui.get_icons();
+        let Some(e) = self.stack.last_mut() else { return };
+        let Some(visible) = e.data.as_ref().map(|d| d.visible()) else { return };
+        let Some(kind) = e.parts.get(shown).and_then(|p| visible.get(p.block)).map(|b| b.kind) else { return };
+        // Дальние части отдают картинки и загрузят их снова, когда вернутся на экран.
+        for (i, p) in e.parts.iter_mut().enumerate().filter(|(i, p)| p.loaded && i.abs_diff(shown) > keep_parts(kind)) {
+            p.loaded = false;
+            if let Some(block) = visible.get(p.block) {
+                e.blocks.set_row_data(i, pblock(block, p.rows.clone(), &icons));
+            }
+        }
+        let Some(p) = e.parts.get_mut(shown).filter(|p| !p.loaded) else { return };
+        let Some(block) = visible.get(p.block) else { return };
+        p.loaded = true;
+        load_block_images(&e.blocks, shown, block, p.rows.clone(), scale);
     }
 
     fn block(&self, b: usize) -> Option<Block> {
@@ -409,6 +520,8 @@ impl St {
             return;
         }
         self.player.send(Cmd::PlayList { source: Source::List { kind, id, title }, tracks, start, after: After::Wave(Source::Wave) });
+        // На паузе трек иначе только встаёт текущим и ждёт второго нажатия (#124).
+        self.player.send(Cmd::Resume);
     }
 
     /// Источник для плеера по открытой странице.
@@ -429,9 +542,13 @@ impl St {
         let icons = ui.get_icons();
         let scale = ui.window().scale_factor();
         let Some(e) = self.stack.last() else { return };
-        let Some(block) = e.data.as_ref().and_then(|d| d.visible().get(b).map(|b| (*b).clone())) else { return };
-        e.blocks.set_row_data(b, pblock(&block, &icons));
-        load_block_images(&e.blocks, b, &block, scale);
+        let Some(block) = e.data.as_ref().and_then(|d| d.visible().get(b).copied()) else { return };
+        for (shown, p) in e.parts.iter().enumerate().filter(|(_, p)| p.block == b) {
+            e.blocks.set_row_data(shown, pblock(block, p.rows.clone(), &icons));
+            if p.loaded {
+                load_block_images(&e.blocks, shown, block, p.rows.clone(), scale);
+            }
+        }
     }
 }
 
@@ -454,6 +571,12 @@ fn title_of(key: &Key) -> String {
 
 // ---------- клики ----------
 
+/// Блок страницы и сдвиг треков для номера блока на экране.
+fn part(shown: i32) -> (usize, usize) {
+    let shown = shown as usize;
+    with(|s| s.part(shown)).unwrap_or((shown, 0))
+}
+
 fn card(b: usize, i: usize) {
     let target = with(|s| {
         let block = s.block(b)?;
@@ -464,6 +587,47 @@ fn card(b: usize, i: usize) {
     if let Some((target, title)) = target {
         open_target(&target, &title);
     }
+}
+
+/// Сменился трек или источник.
+pub fn source_changed(now: &Shared) {
+    with(|s| s.sync_here(now));
+}
+
+/// «Сегодня», «Вчера», «24 ноября», у прошлых лет с годом.
+fn episode_day(day: NaiveDate, today: NaiveDate) -> String {
+    if day == today {
+        return "Сегодня".into();
+    }
+    if today.pred_opt() == Some(day) {
+        return "Вчера".into();
+    }
+    let text = format!("{} {}", day.day(), landing::MONTHS[day.month0() as usize]);
+    if day.year() == today.year() { text } else { format!("{text} {} г.", day.year()) }
+}
+
+/// Текст вкладки «О подкасте», «О книге», «О сказке».
+fn about_text(a: &api::Album, about: &api::AlbumAbout) -> String {
+    let mut out = vec![about.description.clone()];
+    let names = a.artist_list.iter().map(|x| x.name.as_str()).collect::<Vec<_>>();
+    if !names.is_empty() {
+        out.push(format!("{}: {}", if names.len() > 1 { "Чтецы" } else { "Чтец" }, names.join(", ")));
+    }
+    let labels = about.labels.iter().map(|l| l.1.as_str()).collect::<Vec<_>>();
+    if !labels.is_empty() {
+        let title = match (a.kind.as_str(), labels.len() > 1) {
+            ("podcast", false) => "Издатель",
+            ("podcast", true) => "Издатели",
+            (_, false) => "Лейбл",
+            (_, true) => "Лейблы",
+        };
+        out.push(format!("{title}: {}", labels.join(", ")));
+    }
+    if about.explicit {
+        out.push("Возрастное ограничение: 18+".into());
+    }
+    out.retain(|s| !s.is_empty());
+    out.join("\n\n")
 }
 
 /// Открыть страницу поверх волны или плеера: album:ID, artist:ID, playlists.
@@ -490,8 +654,9 @@ fn open_target(target: &str, title: &str) {
             let tab = p.next().and_then(|t| t.parse().ok()).unwrap_or(0);
             Key::Landing(skel, tab, title.into())
         }
-        "tag" | "query" => {
-            let q = if kind == "query" { arg } else { title };
+        "tag" => Key::Tag(arg.into()),
+        "query" => {
+            let q = arg;
             with(|s| {
                 s.open(Key::Search);
                 if let Some(ui) = s.ui.upgrade() {
@@ -534,9 +699,10 @@ fn menu(b: usize, i: usize) {
         let Some(t) = s.block(b).and_then(|b| b.tracks.get(i).cloned()) else { return };
         let Some(ui) = s.ui.upgrade() else { return };
         let pages = ui.global::<Pages>();
-        let mut row = prow(&t, None);
+        let mut row = prow(&t, None, false);
         pages.set_menu_track(row.clone());
         pages.set_menu_liked(s.player.is_liked(&t.id));
+        pages.set_menu_disliked(s.player.is_disliked(&t.id));
         pages.set_menu_open(true);
         if let Some(uri) = &t.cover {
             let px = ((80.0 * ui.window().scale_factor()).round() as u32).min(1000);
@@ -563,14 +729,14 @@ fn menu_action(n: i32) {
         }
         1 => {
             let liked = !player.is_liked(&t.id);
-            player.send(Cmd::LikeTrack(t));
+            player.send(Cmd::LikeTrack(t, None));
             with(|s| {
                 if let Some(ui) = s.ui.upgrade() {
                     ui.global::<Pages>().set_menu_liked(liked);
                 }
             });
         }
-        2 | 3 => player.send(Cmd::Enqueue { track: t, next: n == 2 }),
+        2 | 3 => player.send(Cmd::Enqueue { tracks: vec![t], next: n == 2 }),
         4 => sys::share(&crate::track_link(&t)),
         6 => {
             if let Some(a) = &t.album_id {
@@ -578,16 +744,41 @@ fn menu_action(n: i32) {
             }
         }
         7 => open_artists(&t.artist_list),
-        8 => {
-            let uid = now::uid();
-            std::thread::spawn(move || {
-                if let Err(e) = api.dislike(&uid, &t.full_id()) {
-                    log(format!("дизлайк: {e}"));
-                }
-            });
-        }
+        8 => player.send(Cmd::DislikeTrack(t, None)),
+        9 => crate::download::start(api, "", vec![t]),
+        10 => about(&t),
         _ => {}
     }
+}
+
+/// Шторка «О треке»: шапка сразу, участники записи — когда придут.
+pub fn about(t: &Track) {
+    let Some((Some(ui), api)) = with(|s| (s.ui.upgrade(), s.api.clone())) else { return };
+    let pages = ui.global::<Pages>();
+    let title = if t.version.is_empty() { t.title.clone() } else { format!("{} ({})", t.title, t.version) };
+    pages.set_about_title(title.into());
+    pages.set_about_artists(t.artists.clone().into());
+    pages.set_about_roles(ModelRc::default());
+    pages.set_about_names(ModelRc::default());
+    pages.set_about_status("Загрузка…".into());
+    pages.set_about_open(true);
+    let id = t.id.clone();
+    std::thread::spawn(move || {
+        let res = api.track_credits(&id);
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = crate::UI.get().and_then(|w| w.upgrade()) else { return };
+            let pages = ui.global::<Pages>();
+            match res {
+                Ok(credits) if credits.is_empty() => pages.set_about_status("Нет данных об участниках записи".into()),
+                Ok(credits) => {
+                    let (roles, names): (Vec<SharedString>, Vec<SharedString>) = credits.into_iter().map(|(r, n)| (r.into(), n.into())).unzip();
+                    pages.set_about_roles(ModelRc::new(VecModel::from(roles)));
+                    pages.set_about_names(ModelRc::new(VecModel::from(names)));
+                }
+                Err(e) => pages.set_about_status(format!("Не удалось загрузить: {e}").into()),
+            }
+        });
+    });
 }
 
 fn pick(i: usize) {
@@ -605,6 +796,36 @@ fn more(b: usize) {
     if let Some(key) = with(|s| s.block(b).and_then(|b| b.more)).flatten() {
         push(key);
     }
+}
+
+/// Порядок «Моих плейлистов» из шторки «Сортировка»; живёт до закрытия приложения.
+static PLAYLIST_SORT: AtomicI32 = AtomicI32::new(0);
+
+fn sorted_playlists(tabs: &[(String, Vec<api::Playlist>)], sort: i32) -> Vec<(String, Vec<Block>)> {
+    tabs.iter()
+        .map(|(title, list)| {
+            let mut list: Vec<&api::Playlist> = list.iter().collect();
+            match sort {
+                1 => list.sort_by(|a, b| b.modified.cmp(&a.modified)),
+                2 => list.sort_by_cached_key(|p| p.title.to_lowercase()),
+                _ => {}
+            }
+            let cards = list.into_iter().map(|p| lcard_from(&api::playlist_card(p))).collect();
+            (title.clone(), vec![Block::cards(ROWS, "", cards)])
+        })
+        .collect()
+}
+
+fn sort_picked(sort: i32) {
+    PLAYLIST_SORT.store(sort, Ordering::Relaxed);
+    with(|s| {
+        let Some(d) = s.stack.last_mut().and_then(|e| e.data.as_mut()) else { return };
+        if d.playlists.is_empty() {
+            return;
+        }
+        d.tabs = sorted_playlists(&d.playlists, sort);
+        s.show();
+    });
 }
 
 fn chip(b: usize, i: usize) {
@@ -662,16 +883,23 @@ fn action(b: usize, n: i32) {
                     s.open(key);
                 }
             }
+            (2, _) if d.is_playing(&s.player.state()) => s.player.send(Cmd::PlayPause),
             (_, Entity::Artist(id)) if block.kind == WAVE || n == 2 => {
                 let name = d.title.clone();
                 s.player.send(Cmd::Wave(Source::Seed { station: format!("artist:{id}"), header: "Моя волна по исполнителю".into(), title: name }));
                 s.player.send(Cmd::Resume);
             }
-            (0, Entity::Artist(id)) => {
-                let liked = now::toggle_artist(id);
+            (0 | 3, Entity::Artist(id)) => {
+                if n == 0 {
+                    now::toggle_artist(id);
+                } else {
+                    now::toggle_artist_dislike(id);
+                }
+                let (liked, disliked) = (now::artist_liked(id), now::artist_disliked(id));
                 if let Some(e) = s.stack.last_mut() {
                     if let Some(bl) = e.data.as_mut().and_then(|d| d.visible_mut(b)) {
                         bl.liked = liked;
+                        bl.disliked = disliked;
                     }
                 }
                 s.rebuild_block(b);
@@ -681,19 +909,14 @@ fn action(b: usize, n: i32) {
                 let id = id.clone();
                 std::thread::spawn(move || match api.trailer(&format!("artists/{id}")) {
                     Ok((title, tracks)) => {
-                        p.send(Cmd::PlayList { source: Source::List { kind: ListKind::Artist, id, title }, tracks, start: 0, after: After::Wave(Source::Wave) })
+                        p.send(Cmd::PlayList { source: Source::List { kind: ListKind::Artist, id, title }, tracks, start: 0, after: After::Wave(Source::Wave) });
+                        p.send(Cmd::Resume);
                     }
                     Err(e) => log(format!("трейлер: {e}")),
                 });
             }
             (2, _) => {
-                let tracks: Vec<Track> = d.visible().iter().find(|b| matches!(b.kind, TRACKS | NUMBERED)).map(|b| b.tracks.clone()).unwrap_or_default();
-                // Уже играет трек с этой страницы: кнопка ставит на паузу и снимает с неё.
-                let current = s.player.state().track.map(|t| t.id);
-                if current.is_some_and(|id| tracks.iter().any(|t| t.id == id)) {
-                    s.player.send(Cmd::PlayPause);
-                    return;
-                }
+                let tracks: Vec<Track> = d.tracks().to_vec();
                 let (kind, id, title) = s.list_source();
                 s.play(tracks, 0, kind, id, title);
             }
@@ -718,7 +941,7 @@ fn action(b: usize, n: i32) {
                 s.rebuild_block(b);
             }
             (6, _) => {
-                let tracks: Vec<Track> = d.visible().iter().find(|b| matches!(b.kind, TRACKS | NUMBERED)).map(|b| b.tracks.clone()).unwrap_or_default();
+                let tracks: Vec<Track> = d.tracks().to_vec();
                 crate::download::start(s.api.clone(), &d.title, tracks);
             }
             (3, Entity::Album(id)) => sys::share(&format!("https://music.yandex.ru/album/{id}")),
@@ -743,9 +966,9 @@ fn search_edited(text: String, delay: Duration) {
             }
             return;
         }
+        let api = s.api.clone();
         let run = move || {
-            let Some(api) = with(|s| s.api.clone()) else { return };
-            let text = text.clone();
+            let (api, text) = (api.clone(), text.clone());
             std::thread::spawn(move || {
                 let res = fetch(&api, "", &Key::Results(text));
                 let _ = slint::invoke_from_event_loop(move || {
@@ -811,7 +1034,7 @@ fn pcard(c: &LCard, icons: &Icons) -> PCard {
     }
 }
 
-fn prow(t: &Track, pos: Option<&String>) -> PRow {
+fn prow(t: &Track, pos: Option<&String>, best: bool) -> PRow {
     PRow {
         id: t.id.clone().into(),
         title: if t.version.is_empty() { t.title.clone() } else { format!("{} {}", t.title, t.version) }.into(),
@@ -819,12 +1042,22 @@ fn prow(t: &Track, pos: Option<&String>) -> PRow {
         cover: Image::default(),
         explicit: t.explicit,
         pos: pos.cloned().unwrap_or_default().into(),
+        best: best && t.best,
     }
 }
 
-fn pblock(b: &Block, icons: &Icons) -> PBlock {
-    let cards: Vec<PCard> = b.shown_cards().iter().map(|c| pcard(c, icons)).collect();
-    let mut rows: Vec<PRow> = b.tracks.iter().enumerate().map(|(i, t)| prow(t, b.pos.get(i))).collect();
+/// Блок на экране с треками или карточками `rows`; у продолжения длинного списка нет заголовка.
+fn pblock(b: &Block, rows: Range<usize>, icons: &Icons) -> PBlock {
+    let first = rows.start;
+    let (cards, rows) = if b.kind == GRID { (&b.shown_cards()[rows], 0..0) } else { (b.shown_cards(), rows) };
+    let cards: Vec<PCard> = cards.iter().map(|c| pcard(c, icons)).collect();
+    let mut rows: Vec<PRow> = rows.map(|i| prow(&b.tracks[i], b.pos.get(i), b.best)).collect();
+    if b.dates {
+        let today = chrono::Local::now().date_naive();
+        for (row, t) in rows.iter_mut().zip(&b.tracks[first..]) {
+            row.subtitle = t.pub_date.map(|day| episode_day(day, today)).unwrap_or_default().into();
+        }
+    }
     // В альбоме оригинал подписывает только треки с другим составом исполнителей.
     if b.kind == NUMBERED {
         rows.iter_mut().filter(|r| r.subtitle.as_str() == b.subtitle).for_each(|r| r.subtitle = "".into());
@@ -832,9 +1065,9 @@ fn pblock(b: &Block, icons: &Icons) -> PBlock {
     let chips: Vec<SharedString> = b.tabs.iter().map(|t| SharedString::from(t.0.as_str())).collect();
     PBlock {
         kind: b.kind,
-        title: b.title.clone().into(),
+        title: if first == 0 { b.title.clone().into() } else { SharedString::default() },
         subtitle: b.subtitle.clone().into(),
-        more: b.more.is_some(),
+        more: first == 0 && b.more.is_some(),
         cards: ModelRc::from(Rc::new(VecModel::from(cards))),
         rows: ModelRc::from(Rc::new(VecModel::from(rows))),
         chips: ModelRc::from(Rc::new(VecModel::from(chips))),
@@ -843,6 +1076,7 @@ fn pblock(b: &Block, icons: &Icons) -> PBlock {
         text: b.text.clone().into(),
         bg: color(b.bg, Color::from_rgb_u8(0x55, 0x55, 0x55)),
         liked: b.liked,
+        disliked: b.disliked,
     }
 }
 
@@ -859,14 +1093,16 @@ fn card_dp(kind: i32) -> f32 {
     }
 }
 
-fn load_block_images(blocks: &Rc<VecModel<PBlock>>, bi: usize, b: &Block, scale: f32) {
+fn load_block_images(blocks: &Rc<VecModel<PBlock>>, bi: usize, b: &Block, shown_rows: Range<usize>, scale: f32) {
+    let (shown_cards, shown_rows) = if b.kind == GRID { (&b.shown_cards()[shown_rows], 0..0) } else { (b.shown_cards(), shown_rows) };
     let Some(pb) = blocks.row_data(bi) else { return };
     let px = |dp: f32| ((dp * scale).round() as u32).clamp(1, 1000);
     IMAGES.with(|images| {
         if let Some(uri) = &b.image {
             let size = px(if b.kind == LIKES_HEAD { 84.0 } else { 420.0 });
-            let (m, url) = (blocks.clone(), api::pic(uri, size));
-            images.get(&url, size, move |img| {
+            let (m, url) = (Rc::downgrade(blocks), api::pic(uri, size));
+            images.get_cancellable(&url, size, move |img| {
+                let Some(m) = m.upgrade() else { return };
                 if let Some(mut row) = m.row_data(bi) {
                     row.image = img.clone();
                     m.set_row_data(bi, row);
@@ -875,13 +1111,13 @@ fn load_block_images(blocks: &Rc<VecModel<PBlock>>, bi: usize, b: &Block, scale:
         }
         let cards = pb.cards.clone();
         let size = px(card_dp(b.kind));
-        for (i, c) in b.shown_cards().iter().enumerate() {
+        for (i, c) in shown_cards.iter().enumerate() {
             if c.extra.starts_with("icon:") {
                 continue;
             }
             for (slot, uri) in c.covers.iter().filter(|u| !u.is_empty()).take(2).enumerate() {
                 let m = cards.clone();
-                images.get(&api::pic(uri, size), size, move |img| {
+                images.get_cancellable(&api::pic(uri, size), size, move |img| {
                     if let Some(mut row) = m.row_data(i) {
                         if slot == 0 {
                             row.cover = img.clone();
@@ -895,10 +1131,10 @@ fn load_block_images(blocks: &Rc<VecModel<PBlock>>, bi: usize, b: &Block, scale:
         }
         let rows = pb.rows.clone();
         let size = px(52.0);
-        for (i, t) in b.tracks.iter().enumerate() {
+        for (i, t) in b.tracks[shown_rows].iter().enumerate() {
             let Some(uri) = &t.cover else { continue };
             let m = rows.clone();
-            images.get(&api::pic(uri, size), size, move |img| {
+            images.get_cancellable(&api::pic(uri, size), size, move |img| {
                 if let Some(mut row) = m.row_data(i) {
                     row.cover = img.clone();
                     m.set_row_data(i, row);
@@ -955,8 +1191,11 @@ fn landing_block(kind: &str, title: &str, more: bool, uri: &str, b: LBlock) -> B
         }
         "CHART_TRACKS" => {
             let pos = b.chart.iter().map(|(p, _)| p.to_string()).collect();
-            return Block { pos, more: more_key, ..Block::tracks(title, b.tracks.into_iter().take(5).collect()) };
+            // Блок лендинга отдаёт только топ-10, весь чарт — /landing3/chart, как на ПК.
+            let more = Some(Key::Block(kind.to_string(), "/landing3/chart".into(), title.to_string()));
+            return Block { pos, more, ..Block::tracks(title, b.tracks.into_iter().take(5).collect()) };
         }
+        "NON_MUSIC_CATEGORY" => Block::cards(CARDS, title, b.cards.into_iter().take(20).collect()),
         "DONATIONS" | "EDITORIAL_ARTISTS" => Block::cards(ARTISTS, title, b.cards),
         "EDITORIAL_PROMOTIONS" => Block::cards(BANNERS, title, b.cards),
         "SPECIAL" => match b.banner {
@@ -1047,6 +1286,10 @@ fn fetch(api: &Api, uid: &str, key: &Key) -> Result<PageData, String> {
             head.extend(load_blocks(api, &defs));
             PageData { has_search: true, ..PageData::new(title, head) }
         }
+        Key::Tag(id) => {
+            let (title, cards) = api.tag_playlists(id)?;
+            PageData::new(&title, vec![Block::cards(GRID, "", cards.iter().map(lcard_from).collect())])
+        }
         Key::Concerts => {
             let v = api.get_raw(FEED)?;
             let b = landing::parse_block("CONCERTS_PERSONAL", &v);
@@ -1074,7 +1317,7 @@ fn fetch(api: &Api, uid: &str, key: &Key) -> Result<PageData, String> {
         Key::Artist(id) => artist(api, id)?,
         Key::ArtistTracks(id) => PageData::new("Все треки", vec![Block::new(PLAY, ""), Block::tracks("", api.artist_tracks(id)?)]),
         Key::ArtistAlbums(id) => {
-            let cards = api.artist_albums(id, "direct-albums", "rating")?.iter().map(lcard_from).collect();
+            let cards = api.artist_albums(id, "direct-albums")?.iter().map(lcard_from).collect();
             PageData::new("Альбомы", vec![Block::cards(GRID, "", cards)])
         }
         Key::ArtistPlaylists(id) => {
@@ -1111,17 +1354,34 @@ fn fetch(api: &Api, uid: &str, key: &Key) -> Result<PageData, String> {
                 ..Block::new(ALBUM_HEAD, &a.title)
             };
             let pos = (1..=tracks.len()).map(|n| n.to_string()).collect();
-            let list = Block { kind: NUMBERED, pos, subtitle: a.artists.clone(), ..Block::tracks("", tracks) };
+            let podcast = a.kind == "podcast";
+            let episodes = if podcast { crate::net::plural(tracks.len() as u64, "выпуск", "выпуска", "выпусков") } else { "Оглавление".into() };
+            let list = Block { kind: NUMBERED, pos, subtitle: a.artists.clone(), best: true, dates: podcast, ..Block::tracks("", tracks) };
             let cover = LCard { covers: a.cover.iter().cloned().collect(), ..Default::default() };
             let wave = Block { subtitle: a.title.clone(), bg, cards: vec![cover], ..Block::new(WAVE, "Моя волна по альбому") };
-            PageData { overlay: true, has_search: true, entity: Entity::Album(a.id.clone()), ..PageData::new(&a.title, vec![head, list, wave]) }
+            let mut d = PageData { overlay: true, has_search: true, entity: Entity::Album(a.id.clone()), ..PageData::new(&a.title, vec![head]) };
+            match &a.about {
+                Some(about) => {
+                    let title = match a.kind.as_str() {
+                        "podcast" => "О подкасте",
+                        "audiobook" => "О книге",
+                        _ => "О сказке",
+                    };
+                    let text = Block { text: about_text(&a, about), ..Block::new(TEXT, "") };
+                    let tabs = vec![(episodes, vec![list, wave]), (title.to_string(), vec![text])];
+                    d.head.push(Block { tabs: tabs.iter().map(|t| (t.0.clone(), Vec::new())).collect(), ..Block::new(CHIPS, "") });
+                    d.tabs = tabs;
+                }
+                None => d.head.extend([list, wave].into_iter().filter(|b| !b.is_empty())),
+            }
+            d
         }
         Key::Playlist(u, k) => {
             let (p, tracks) = api.playlist(u, k)?;
             let sub = [p.owner.clone(), tracks_word(tracks.len() as u64)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
             let liked = api.liked_playlist_keys(uid).is_ok_and(|keys| keys.contains(&format!("playlist:{u}:{k}")));
             let head = Block { subtitle: sub, image: p.covers.first().cloned(), text: likes_text(p.likes), liked, ..Block::new(LIST_HEAD, &p.title) };
-            PageData { entity: Entity::Playlist(p.uid.clone(), p.kind.clone()), ..PageData::new(&p.title, vec![head, Block::tracks("", tracks)]) }
+            PageData { entity: Entity::Playlist(p.uid.clone(), p.kind.clone()), ..PageData::new(&p.title, vec![head, Block { best: true, ..Block::tracks("", tracks) }]) }
         }
         Key::Likes => {
             let tracks = api.liked_tracks(uid)?;
@@ -1146,18 +1406,34 @@ fn fetch(api: &Api, uid: &str, key: &Key) -> Result<PageData, String> {
                 .take(300)
                 .collect();
             let tracks = if ids.is_empty() { Vec::new() } else { api.tracks(&ids)? };
-            PageData::new("Ваши дизлайки", vec![Block::tracks("", tracks)])
-        }
-        Key::Playlists | Key::Albums => {
-            let (block, title, kind) = if *key == Key::Playlists {
-                ("playlists-liked-and-playlists-created", "Плейлисты", ROWS)
-            } else {
-                ("albums-liked-and-albums-presaved", "Альбомы", GRID)
-            };
-            let tabs: Vec<(String, Vec<LCard>)> = api.collection_tabs(block)?.into_iter().map(|(t, c)| (t, c.iter().map(lcard_from).collect())).collect();
-            let mut d = PageData::new(title, vec![]);
+            let artists = api
+                .disliked_artists(uid)?
+                .into_iter()
+                .map(|a| LCard { title: a.name, covers: a.cover.into_iter().collect(), round: true, target: format!("artist:{}", a.id), ..Default::default() })
+                .collect();
+            let or_empty = |b: Block| if b.is_empty() { Block { text: "Здесь пока пусто".into(), ..Block::new(EMPTY, "") } } else { b };
+            let tabs = vec![
+                ("Треки".to_string(), vec![or_empty(Block::tracks("", tracks))]),
+                ("Исполнители".to_string(), vec![or_empty(Block::cards(GRID, "", artists))]),
+            ];
+            let mut d = PageData::new("Ваши дизлайки", vec![]);
             d.head.push(Block { tabs: tabs.iter().map(|t| (t.0.clone(), Vec::new())).collect(), ..Block::new(CHIPS, "") });
-            d.tabs = tabs.into_iter().map(|(t, c)| (t, vec![Block::cards(kind, "", c)])).collect();
+            d.tabs = tabs;
+            d
+        }
+        Key::Playlists => {
+            let playlists = api.collection_playlists()?;
+            let mut d = PageData::new("Плейлисты", vec![]);
+            d.head.push(Block { tabs: playlists.iter().map(|t| (t.0.clone(), Vec::new())).collect(), ..Block::new(CHIPS, "") });
+            d.tabs = sorted_playlists(&playlists, PLAYLIST_SORT.load(Ordering::Relaxed));
+            d.playlists = playlists;
+            d
+        }
+        Key::Albums => {
+            let tabs: Vec<(String, Vec<LCard>)> = api.collection_tabs("albums-liked-and-albums-presaved")?.into_iter().map(|(t, c)| (t, c.iter().map(lcard_from).collect())).collect();
+            let mut d = PageData::new("Альбомы", vec![]);
+            d.head.push(Block { tabs: tabs.iter().map(|t| (t.0.clone(), Vec::new())).collect(), ..Block::new(CHIPS, "") });
+            d.tabs = tabs.into_iter().map(|(t, c)| (t, vec![Block::cards(GRID, "", c)])).collect();
             d
         }
         Key::History => {

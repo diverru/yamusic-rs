@@ -1,7 +1,7 @@
 // Страница исполнителя.
 
 import { Theme } from "theme.slint";
-import { Icons, Icon, Cover, Shimmer, NavArrows } from "widgets.slint";
+import { Icons, Icon, Cover, Shimmer, NavArrows, ScrollBar } from "widgets.slint";
 import { T, App } from "state.slint";
 import { TrackRow, BlockHeader } from "rows.slint";
 import { Shelf } from "shelf.slint";
@@ -109,7 +109,7 @@ export component ArtistPage inherits Rectangle {
             y: 222px;
             height: 40px;
             spacing: 12px;
-            PillAction { primary: true; icon: Icons.play-small; text: T.t("Слушать"); clicked => { App.artist-play(); } }
+            PillAction { primary: true; icon: App.ar-source && App.playing ? Icons.pause-small : Icons.play-small; text: T.t("Слушать"); clicked => { App.artist-play(); } }
             PillAction { icon: Icons.trailer-small; text: T.t("Трейлер"); clicked => { App.artist-trailer(); } }
             PillAction { icon: App.ar-liked ? Icons.liked-small : Icons.like-small; clicked => { App.artist-like(); } }
             PillAction { icon: App.ar-pinned ? Icons.pin-filled-small : Icons.pin-small; clicked => { App.artist-pin(); } }
@@ -211,7 +211,9 @@ export component ArtistPage inherits Rectangle {
                     y: 0;
                     border-radius: Theme.radius-size-m;
                     background: @linear-gradient(135deg, #ff6b5c 0%, #d9365e 100%);
-                    Icon { source: Icons.note; size: 28px; colorize: #ffffff; }
+                    Icon { visible: App.ar-familiar-cover.width == 0; source: Icons.note; size: 28px; colorize: #ffffff; }
+                    // Картинка «Знакомое вам» с сервера, как у FamiliarYou оригинала (#184).
+                    Image { source: App.ar-familiar-cover; width: 58px; height: 58px; }
                 }
                 BlockHeader { x: 70px; y: 6px; text: T.t("Знакомое вам"); clicked => { App.artist-familiar(); } }
                 Text {
@@ -259,5 +261,9 @@ export component ArtistPage inherits Rectangle {
     NavArrows {
         x: pad;
         y: 13px;
+    }
+    ScrollBar {
+        content-y <=> flick.content-y;
+        content-height: flick.content-height;
     }
 }

@@ -18,9 +18,13 @@ mod client;
 #[path = "../../src/config.rs"]
 #[allow(dead_code)]
 mod config;
+#[path = "../../src/decode.rs"]
+mod decode;
 #[path = "../../src/eq.rs"]
 #[allow(dead_code)]
 mod eq;
+#[path = "../../src/fade.rs"]
+mod fade;
 #[path = "../../src/flac.rs"]
 #[allow(dead_code)]
 mod flac;
@@ -36,6 +40,8 @@ mod landing;
 #[path = "../../src/net.rs"]
 #[allow(dead_code)]
 mod net;
+#[path = "../../src/output.rs"]
+mod output;
 #[path = "../../src/palette.rs"]
 mod palette;
 #[path = "../../src/player.rs"]
@@ -51,6 +57,8 @@ mod stream;
 #[path = "../../src/tags.rs"]
 #[allow(dead_code)]
 mod tags;
+#[path = "../../src/ynison.rs"]
+mod ynison;
 
 mod blob;
 mod download;
@@ -144,10 +152,21 @@ fn on_lifecycle(event: &slint::android::android_activity::PollEvent<'_>) {
 fn run() -> Result<(), slint::PlatformError> {
     let ui = App::new()?;
     let _ = UI.set(ui.as_weak());
+    if let Some(top) = sys::status_bar_height() {
+        ui.global::<T>().set_top(top);
+    }
     let shader = match original::Apk::open_installed() {
         Some(mut apk) => {
             original::register_fonts(&mut apk);
-            set_icons(&ui, load_icons(|name| apk.icon(name).and_then(|svg| slint::Image::load_from_svg_data(svg.as_bytes()).ok())));
+            // В другой версии оригинала иконку могут переименовать: тогда берём её из веб-версии.
+            let mut sprite = None;
+            set_icons(&ui, load_icons(|name| {
+                apk.icon(name).and_then(|svg| slint::Image::load_from_svg_data(svg.as_bytes()).ok()).or_else(|| {
+                    log(format!("иконки {name} нет в оригинале, берём с music.yandex.ru"));
+                    let sprite = sprite.get_or_insert_with(|| crate::assets::Sprite::load(&mut crate::assets::Source::open()));
+                    web_icon(sprite.as_ref()?, name)
+                })
+            }));
             original::wave_shader(&mut apk)
         }
         None => {
@@ -290,11 +309,11 @@ fn bind_player(ui: &App, player: &Player, sleep: &Rc<RefCell<SleepTimer>>) {
     let p = player.clone();
     now.on_like(move || {
         if let Some(t) = p.state().track {
-            p.send(Cmd::LikeTrack(t));
+            p.send(Cmd::LikeTrack(t, None));
         }
     });
     let p = player.clone();
-    now.on_dislike(move || p.send(Cmd::Dislike));
+    now.on_dislike(move || p.send(Cmd::Dislike(None)));
     let p = player.clone();
     now.on_seek(move |f| {
         let s = p.state();
@@ -311,6 +330,8 @@ fn bind_player(ui: &App, player: &Player, sleep: &Rc<RefCell<SleepTimer>>) {
         };
         p.send(Cmd::Repeat(next));
     });
+    let p = player.clone();
+    now.on_toggle_shuffle(move || p.send(Cmd::Shuffle(!p.state().shuffle)));
     let p = player.clone();
     now.on_track_wave(move || {
         let Some(t) = p.state().track else { return };
@@ -329,12 +350,10 @@ fn bind_player(ui: &App, player: &Player, sleep: &Rc<RefCell<SleepTimer>>) {
         let Some(album) = t.album_id else { return };
         let p = p.clone();
         std::thread::spawn(move || match api.trailer(&format!("albums/{album}")) {
-            Ok((title, tracks)) => p.send(Cmd::PlayList {
-                source: Source::List { kind: ListKind::Album, id: album, title },
-                tracks,
-                start: 0,
-                after: After::Wave(Source::Wave),
-            }),
+            Ok((title, tracks)) => {
+                p.send(Cmd::PlayList { source: Source::List { kind: ListKind::Album, id: album, title }, tracks, start: 0, after: After::Wave(Source::Wave) });
+                p.send(Cmd::Resume);
+            }
             Err(e) => log(format!("трейлер: {e}")),
         });
     });
@@ -348,6 +367,7 @@ fn bind_player(ui: &App, player: &Player, sleep: &Rc<RefCell<SleepTimer>>) {
                 start: i as usize,
                 after: After::Wave(Source::Wave),
             });
+            p.send(Cmd::Resume);
         }
     });
     let p = player.clone();
@@ -373,6 +393,17 @@ fn bind_player(ui: &App, player: &Player, sleep: &Rc<RefCell<SleepTimer>>) {
     now.on_open_album(move || {
         if let Some(a) = p.state().track.and_then(|t| t.album_id) {
             pages::open(&format!("album:{a}"));
+        }
+    });
+    let p = player.clone();
+    now.on_open_source(move || {
+        let Source::List { kind, id, .. } = p.state().source else { return };
+        match kind {
+            ListKind::Album => pages::open(&format!("album:{id}")),
+            ListKind::Playlist => pages::open(&format!("playlist:{id}")),
+            ListKind::Artist => pages::open(&format!("artist:{id}")),
+            ListKind::Likes => pages::open("likes:"),
+            ListKind::Tracks => {}
         }
     });
     now.on_open_playlists(|| pages::open("playlists"));
@@ -452,6 +483,7 @@ fn sync(ui: &App, player: &Player, wave: &Rc<RefCell<Option<wave_gl::Wave>>>, qu
     let s = player.state();
     now::set_uid(&s.uid);
     now::track_changed(s.track.as_ref());
+    pages::source_changed(&s);
     let now = ui.global::<Now>();
     now.set_track_id(s.track.as_ref().map(|t| t.id.as_str()).unwrap_or("").into());
     now.set_playing(s.playing);
@@ -466,6 +498,7 @@ fn sync(ui: &App, player: &Player, wave: &Rc<RefCell<Option<wave_gl::Wave>>>, qu
         now.set_duration_text(now::time(s.duration).into());
     }
     now.set_lyric(now::lyric_at(s.position));
+    now.set_shuffle(s.shuffle);
     now.set_repeat(match s.repeat {
         Repeat::Off => 0,
         Repeat::All => 1,
@@ -585,18 +618,21 @@ fn load_web_assets(ui: &App) {
         log("спрайт иконок music.yandex.ru не скачался");
         return;
     };
+    set_icons(ui, load_icons(|name| web_icon(&sprite, name)));
+}
+
+/// Иконка по имени из оригинала: своя или из спрайта веб-версии.
+fn web_icon(sprite: &crate::assets::Sprite, name: &str) -> Option<slint::Image> {
+    if let Some((_, svg)) = OWN_ICONS.iter().find(|(android, _)| *android == name) {
+        return slint::Image::load_from_svg_data(svg.as_bytes()).ok();
+    }
+    let id = WEB_ICONS.iter().find(|(android, _)| *android == name)?.1;
     let vars = std::collections::HashMap::from([
         ("--ym-logo-color-primary-back", "transparent"),
         ("--ym-logo-text-color", "#fff"),
         ("currentColor", "#fff"),
     ]);
-    set_icons(ui, load_icons(|name| {
-        if let Some((_, svg)) = OWN_ICONS.iter().find(|(android, _)| *android == name) {
-            return slint::Image::load_from_svg_data(svg.as_bytes()).ok();
-        }
-        let id = WEB_ICONS.iter().find(|(android, _)| *android == name)?.1;
-        Some(sprite.image(id, &vars))
-    }));
+    Some(sprite.image(id, &vars))
 }
 
 /// Иконки, для которых в спрайте веб-версии нет похожих.
@@ -614,6 +650,7 @@ const OWN_ICONS: &[(&str, &str)] = &[
 /// Иконки Android и ближайшие к ним символы спрайта веб-версии.
 const WEB_ICONS: &[(&str, &str)] = &[
     ("ic_yandex_music_logo_ru", "musicLogoLeftRu"),
+    ("ic_lightning_16", "lightning_xxs"),
     ("ic_search_24", "search_xs"),
     ("ic_play_32", "play_m"),
     ("ic_pause_32", "pause_m"),
@@ -630,6 +667,8 @@ const WEB_ICONS: &[(&str, &str)] = &[
     ("ic_dislike_24", "dislike_xs"),
     ("ic_repeat_default_40", "repeat_xs"),
     ("ic_repeat_active_1_40", "repeat_one_xs"),
+    ("ic_shuffle_default_40", "shuffle_xs"),
+    ("ic_shuffle_active_40", "shuffle_xs"),
     ("ic_lyrics_default_40", "syncLyrics_m"),
     ("ui_kit_ic_download_24", "download_xxs"),
     ("ic_timer_24", "history_m"),
@@ -640,6 +679,7 @@ const WEB_ICONS: &[(&str, &str)] = &[
     ("ui_kit_ic_full_screen_24", "fullscreen_xs"),
     ("ic_arrow_right_small", "arrowRight_xxs"),
     ("ui_kit_ic_done_24", "check_xs"),
+    ("ic_sort_24", "filter_xs"),
     ("ic_tracklyrics_24", "lyrics_xxs"),
     ("ic_trailer_24", "trailer_xs"),
     ("ui_kit_ic_play_24", "play_xs"),
@@ -673,16 +713,20 @@ fn load_icons(mut icon: impl FnMut(&str) -> Option<slint::Image>) -> Icons {
         dislike: icon("ic_dislike_24"),
         repeat: icon("ic_repeat_default_40"),
         repeat_one: icon("ic_repeat_active_1_40"),
+        shuffle: icon("ic_shuffle_default_40"),
+        shuffle_on: icon("ic_shuffle_active_40"),
         lyrics: icon("ic_lyrics_default_40"),
         download: icon("ui_kit_ic_download_24"),
         timer: icon("ic_timer_24"),
         sound: icon("ui_kit_ic_filter_24"),
         listeners: icon("ic_listeners_16"),
         explicit: icon("ui_kit_ic_circle_attention_outline_16"),
+        info: icon("ui_kit_ic_circle_attention_outline_16"),
         add: icon("ui_kit_ic_add_24"),
         fullscreen: icon("ui_kit_ic_full_screen_24"),
         arrow_right: icon("ic_arrow_right_small"),
         check: icon("ui_kit_ic_done_24"),
+        sort: icon("ic_sort_24"),
         text: icon("ic_tracklyrics_24"),
         trailer: icon("ic_trailer_24"),
         play_small: icon("ui_kit_ic_play_24"),
@@ -691,6 +735,7 @@ fn load_icons(mut icon: impl FnMut(&str) -> Option<slint::Image>) -> Icons {
         kids: icon("ui_kit_ic_kids_24"),
         podcast: icon("ic_podcast_24"),
         clip: icon("ic_clip_24"),
+        best: icon("ic_lightning_16"),
         playlist: icon("ic_playlist_24"),
         album: icon("ic_album_24"),
         profile: icon("ui_kit_ic_profile_24"),
@@ -719,8 +764,10 @@ fn install_wave(ui: &App, fragment: String, wave: Rc<RefCell<Option<wave_gl::Wav
             let Some(ui) = weak.upgrade() else { return };
             if let Some(w) = wave.borrow_mut().as_mut() {
                 let size = ui.window().size();
-                unsafe { w.draw(size.width, size.height) };
-                if w.animating() {
+                let shift = (ui.get_wave_shift() * ui.window().scale_factor()).round() as i32;
+                let motion = if ui.get_wave_moving() { wave_gl::Motion::Moving } else { wave_gl::Motion::Still };
+                unsafe { w.draw(size.width, size.height, shift, motion) };
+                if w.animating() || motion == wave_gl::Motion::Moving {
                     ui.window().request_redraw();
                 }
             }
