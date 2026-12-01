@@ -143,7 +143,16 @@ pub fn wheel_px(_horizontal: bool) -> Option<f32> {
 /// Не прочиталось — пустой список, язык останется русским.
 pub fn preferred_languages() -> Vec<String> {
     let Ok(out) = Command::new("defaults").args(["read", "-g", "AppleLanguages"]).stderr(Stdio::null()).output() else { return Vec::new() };
-    String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().trim_end_matches(',').strip_prefix('"')?.strip_suffix('"').map(String::from)).collect()
+    parse_languages(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Вывод `defaults read`: строки вида `"ru-RU",`, а простые теги вроде `en,` идут без кавычек.
+fn parse_languages(out: &str) -> Vec<String> {
+    out.lines()
+        .map(|l| l.trim().trim_end_matches(',').trim_matches('"'))
+        .filter(|l| !l.is_empty() && *l != "(" && *l != ")")
+        .map(String::from)
+        .collect()
 }
 
 /// Память на macOS отдаёт система сама.
@@ -359,6 +368,12 @@ pub fn cleanup() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn languages_with_and_without_quotes() {
+        let out = "(\n    en,\n    \"ru-RU\",\n    \"uz-Latn-UZ\",\n    kk\n)\n";
+        assert_eq!(super::parse_languages(out), ["en", "ru-RU", "uz-Latn-UZ", "kk"]);
+    }
+
     #[test]
     fn agent_plist() {
         let p = super::agent_plist("/Applications/A & B.app/Contents/MacOS/yamusic-rs");
